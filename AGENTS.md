@@ -1,0 +1,77 @@
+# AGENTS.md – Character Saver (SillyTavern Extension)
+
+## Ziel
+
+Character Saver ist eine Third-Party-Extension für SillyTavern. Sie erkennt in KI-Antworten
+markierte Blöcke für **neue NPCs** und **NPC-Updates**, legt dafür automatisch Einträge im
+Chat-Lorebook (World Info) an bzw. hängt Updates an und entfernt die Delimiter-Blöcke danach
+aus der angezeigten Nachricht.
+
+## Grundarchitektur
+
+- **Kein Build-Step, kein Framework.** Reines JavaScript, geladen über `manifest.json`
+  (`"js": "index.js"`). Einstiegspunkt ist `index.js` (~1300 Zeilen, alles in einer Datei).
+- **SillyTavern-Host-APIs** werden per ES-Import aus `../../../../script.js`,
+  `scripts/world-info.js`, `scripts/events.js`, `scripts/extensions.js`, `scripts/popup.js`
+  bezogen. In Tests werden diese Importe per Regex entfernt und durch VM-Stubs ersetzt.
+- **Event-getrieben:** `MESSAGE_RECEIVED` stößt `processMessage()` (Character Creation) und
+  `processUpdates()` (Updates) an. `APP_READY` / `CHAT_CHANGED` rendern bzw. aktualisieren
+  die Settings-UI und aktivieren das konfigurierte Lorebook.
+- **Zentrale Datenflüsse:**
+  1. `detectCharacterBlocks` / `detectUpdateBlocks` – Regex-Scan nach konfigurierbaren Delimitern.
+  2. `parseCharacterBlock` / `parseUpdateBlock` – Name + Inhalt extrahieren (XML-Tag-Attribute
+     haben Vorrang vor Legacy-Textformaten wie `Name: X` oder `**X**`).
+  3. `createLorebookEntry` / `createOrUpdateLorebookEntry` – Lorebook-Eintrag schreiben
+     (append an `Update for [Name]` oder nummerierte Einträge `Update [Name] #N`).
+  4. erfolgreich verarbeitete Blöcke aus `message.mes` entfernen, `saveChatConditional()`.
+- **Nebenläufigkeit:** Alle Schreibzugriffe auf ein Lorebook werden über `queueWorldWrite()`
+  pro Lorebook-Namen serialisiert (frische Daten via `structuredClone(await loadWorldInfo(...))`).
+- **Pause-/Chat-Wechsel-Sicherheit:** `createProcessingContext()` kapselt `pauseGeneration` und
+  `chatGeneration`. Pausieren oder Chat-Wechsel invalidiert laufende Operationen; bereits laufende
+  Saves dürfen fertig werden, aber es werden keine neuen Blöcke entfernt. Unpausen reviveled
+  abgebrochene Arbeit nicht.
+
+## Prinzipien
+
+- **Delimiter bestimmen Semantik:** Die äußeren Delimiter entscheiden, ob ein Block eine
+  Character-Erstellung oder ein Update ist – unabhängig vom verwendeten NPC-Tag innen.
+- **Robustes Parsen, konservatives Aufräumen:** XML-Inhalte (inkl. Tags, Attribute, interne
+  Formatierung) werden 1:1 gespeichert. Mehrere sibling `<npc_update>`-Elemente in einem Block
+  werden einzeln pro Charakter gespeichert; mehrdeutige/malformierte Gruppen bleiben samt
+  unspeichernter Elemente im Chat stehen (Retry-fähig).
+- **Fehler konservativ behandeln:** Fehlgeschlagene Saves ändern weder Lorebook noch Nachricht;
+  nur erfolgreich gespeicherte Blöcke werden entfernt. "All NPC" wird als geteilter
+  Constant-Eintrag (order 98, vectorized aus) gepflegt.
+- **Konfiguration pro Chat oder pro Charakterkarte:** Lorebook-Auswahl via
+  `chat_metadata.characterSaverWorld` (Scope `chat`) oder
+  `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<datei>`
+  (Scope `character`, namensbasierte Legacy-Einträge nur bei eindeutiger Zuordnung migriert).
+  Die native `world_info`-Metadaten-Zuweisung bleibt kompatibel und wird mit synchronisiert.
+- **Lorebook-Namen** dürfen kein `:` enthalten (`sanitizeWorldName`). Auto-erstellte Bücher
+  heißen `{Character} Chat Lorebook YYYY-MM-DD HH:MM`. Rollback löscht nur neu erstellte, leere
+  Bücher bei Zielwechsel; extern editierte Bücher bleiben mit Warnung erhalten.
+
+## Vorhaben / Roadmap (aus README & Code ersichtlich)
+
+- Nummerierte Update-Einträge mit persistenten Zählern (`updateEntryCounters`), die auch nach
+  Löschen von Einträgen nicht wiederverwendet werden; beide Titelformate
+  (`Update [Name] #N` und Legacy `Update #N for [Name]`) zählen mit.
+- Flexible Delimiter (auch Nicht-Kommentar-Formen), korrekte Behandlung von
+  `<!-- ... end -->`-Sonderfällen beim Schließen.
+- Umfangreiche Regression-Tests für Pause-, Rollback- und Nebenläufigkeitsszenarien.
+
+## Entwicklungs-Workflow
+
+- **Tests:** `node --test test/*.test.mjs` (Node-Test-Runner, VM-basierte Host-Stubs, kein DOM nötig).
+- **Lokale Struktur:** `index.js` (gesamte Logik), `index.html` (Settings-Markup, gespiegelt in
+  `renderSettings()` in `index.js`), `manifest.json`, `test/parser.test.mjs`.
+- **Debugging in SillyTavern:** Konsole filtern auf `[CharacterSaver]`; Test-Hooks über
+  `globalThis.CharacterSaver` (siehe Export am Ende von `index.js`).
+- **Keine neuen Dependencies** einführen; Extension bleibt plain JS ohne Build.
+
+## Konventionen
+
+- Console-Logging mit Präfix `[CharacterSaver]`; `toastr` für Nutzerhinweise (nur wenn definiert).
+- Settings-Defaults in `defaultSettings` in `index.js`; Persistenz über `extension_settings.characterSaver`.
+- Entry-Defaults: Character-Einträge order 99 / vectorized an; Update-Einträge order 100 /
+  vectorized an, depth 4, probability 100, position 0; "All NPC" constant, order 98, vectorized aus.

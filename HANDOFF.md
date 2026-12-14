@@ -1,0 +1,45 @@
+# HANDOFF.md – Character Saver
+
+## Was ist das Projekt?
+
+SillyTavern-Extension (plain JS, kein Build), die KI-generierte NPC-Blöcke zwischen
+konfigurierbaren Delimitern erkennt und als Lorebook-Einträge speichert.
+Repo: `grmp/charSaver`, Branch `main`, Dateien: `index.js`, `index.html`, `manifest.json`,
+`test/parser.test.mjs`, `README.md`.
+
+## Kernlogik in `index.js`
+
+| Bereich | Funktion(en) | Hinweis |
+|---|---|---|
+| Settings | `defaultSettings`, `loadSettings`, `saveSettings`, `renderSettings` | UI-HTML steht inline in `renderSettings()` und gespiegelt in `index.html` |
+| Delimiter-Erkennung | `detectCharacterBlocks`, `detectUpdateBlocks`, `stripBlockDelimiters` | Regex via `escapeRegExp` aus den Settings |
+| Parsing | `parseCharacterBlock`, `parseUpdateBlock`, `extractNpcName`, `splitUpdateBlock` | `name`-Attribut aus `<npc>`/`<npc_update>` schlägt Legacy-Formate (`Name:`, `**Name**`) |
+| Schreiben | `createLorebookEntry`, `createOrUpdateLorebookEntry`, `queueWorldWrite`, `nextUpdateNumber` | Serialisiert pro Lorebook; Counter in `settings.updateEntryCounters` |
+| Lorebook-Verwaltung | `getOrCreateWorldInfoName`, `createLorebookFromInput`, `setConfiguredLorebookName`, `getConfiguredLorebookName`, `activateConfiguredLorebook`, `discardCreatedLorebook` | Scope chat (`chat_metadata.characterSaverWorld`) vs. character (`characterLorebooks['avatar:...']`); native `world_info` wird mit synchronisiert |
+| Pause/Chat-Wechsel | `createProcessingContext`, `isPausedForChat`, `setPausedForChat` | Generations-Zähler invalidieren hängende Operationen |
+| Events | `MESSAGE_RECEIVED`, `APP_READY`, `CHAT_CHANGED` | `processMessage` + `processUpdates` pro empfangener Nachricht |
+
+## Wichtige Regeln beim Weiterentwickeln
+
+1. Tests vor/nach Änderungen: `node --test test/*.test.mjs`.
+2. Niemals Blöcke aus dem Chat entfernen, deren Save fehlgeschlagen ist (Retry bleibt möglich).
+3. Schreibzugriffe auf ein Lorebook immer über `queueWorldWrite` mit frischem `loadWorldInfo`.
+4. `processing.canProcess()` vor jedem asynchronen Schritt prüfen (Pause/Chat-Wechsel).
+5. "All NPC"-Eintrag: beginnt mit `Known NPC=`, eine Zeile pro Charakter, Attribute als `k=v, k=v`.
+6. Lorebook-Namen ohne `:` (`sanitizeWorldName`); case-insensitive Kollisionen respektieren.
+7. Debug-API: `globalThis.CharacterSaver` am Ende von `index.js`.
+
+## Bekannte Design-Entscheidungen
+
+- Äußere Delimiter entscheiden Erstellung vs. Update, egal welcher Tag innen steht.
+- Mehrere sibling `<npc_update>` in einem Block werden pro Charakter einzeln gespeichert;
+  malformierte Gruppen bleiben unverändert im Chat.
+- Pause beendet keine bereits laufenden Saves, aber entfernt deren Blöcke nur bei Erfolg.
+- Auto-Lorebook-Erstellung fragt per Popup, wenn keines konfiguriert ist; Rollback löscht nur
+  leere, neu erstellte Bücher.
+
+## Nützliche Kommandos
+
+```bash
+node --test test/*.test.mjs   # Regressionstests
+```
