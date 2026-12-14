@@ -22,14 +22,20 @@ const defaultSettings = {
     lorebookScope: 'chat',
     characterLorebooks: {},
 
-    // Decision model: a connection profile's LLM decides whether an update is a
-    // relevant extension of the existing character. Update entries are saved
-    // deactivated and only activated when the decision model confirms.
+    // Decision model: an LLM decides whether an update is a relevant extension
+    // of the existing character. Update entries are saved deactivated and only
+    // activated when the decision model confirms. The connection is fully
+    // self-contained (own base URL / model / API key in the extension settings),
+    // independent of SillyTavern's connection profiles and secret store.
     useDecisionModel: false,
-    decisionProfileId: '', // Empty: use the currently selected connection profile
+    decisionConnection: {
+        baseUrl: '',  // e.g. https://openrouter.ai/api/v1 (or .../api/v1/systemone)
+        model: '',    // e.g. jev-latest
+        apiKey: '',   // stored in the extension settings
+    },
     decisionMaxTokens: 512,
-    // 'auto' detects the Decisions/System One API from the profile's base URL
-    // (suffix /decisions or /systemone); 'chat' uses chat completions.
+    // 'auto' detects the Decisions/System One API from the base URL suffix
+    // (/decisions or /systemone); 'chat' posts to {baseUrl}/chat/completions.
     decisionApiMode: 'auto',
     // Minimum "noul" probability (0..1) of the Decisions/System One answer to
     // count as confirmation.
@@ -78,13 +84,7 @@ import {
     characters,
     this_chid,
     saveSettingsDebounced,
-    getRequestHeaders,
 } from '../../../../script.js';
-
-import {
-    findSecret,
-    SECRET_KEYS,
-} from '../../../../scripts/secrets.js';
 
 import {
     METADATA_KEY,
@@ -105,7 +105,6 @@ import {
 
 import {
     extension_settings,
-    getContext,
 } from '../../../../scripts/extensions.js';
 
 import {
@@ -121,6 +120,19 @@ console.log(`[${MODULE_NAME}] All imports successful`);
 function loadSettings() {
     if (extension_settings && extension_settings.characterSaver) {
         settings = { ...defaultSettings, ...extension_settings.characterSaver };
+        settings.decisionConnection = { ...defaultSettings.decisionConnection, ...(settings.decisionConnection || {}) };
+        // Migrate an old connection-profile choice: base URL and model can be
+        // copied over, the API key cannot (secrets are not client-readable).
+        if (settings.decisionProfileId && !settings.decisionConnection.baseUrl) {
+            const profile = extension_settings?.connectionManager?.profiles
+                ?.find(candidate => candidate.id === settings.decisionProfileId);
+            if (profile) {
+                settings.decisionConnection.baseUrl = profile['api-url'] || '';
+                settings.decisionConnection.model = profile.model || '';
+                delete settings.decisionProfileId;
+                saveSettings();
+            }
+        }
         console.log(`[${MODULE_NAME}] Settings loaded:`, settings);
     } else {
         settings = { ...defaultSettings };
@@ -241,9 +253,20 @@ async function renderSettings() {
                     <small>When enabled, update entries are saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character.</small>
                 </div>
                 <div class="marginBot5">
-                    <label for="char_saver_decision_profile">Connection Profile</label>
-                    <select id="char_saver_decision_profile" class="text_pole"></select>
-                    <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
+                    <label>Decision Connection (own, independent of SillyTavern profiles)</label>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_base_url">Base URL</label>
+                        <input id="char_saver_decision_base_url" class="text_pole" type="text" placeholder="https://openrouter.ai/api/v1">
+                        <small>API root. A URL ending in /systemone or /decisions is used as that endpoint directly (auto mode). The API key is stored in the extension settings.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_model">Model</label>
+                        <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest">
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_api_key">API Key</label>
+                        <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                    </div>
                 </div>
                 <div class="marginBot5">
                     <label for="char_saver_decision_api_mode">Decision API Mode</label>
@@ -269,7 +292,7 @@ async function renderSettings() {
                         <i class="fa-solid fa-vial"></i>
                         <span>Test decision model</span>
                     </div>
-                    <small>Sends a sample relevance question to the configured connection profile and shows the raw answer plus the parsed YES/NO.</small>
+                    <small>Sends a sample relevance question through the decision connection above and shows the raw answer plus the parsed YES/NO (or noul).</small>
                 </div>
             </div>
 
@@ -313,7 +336,9 @@ async function renderSettings() {
     const lorebookSelectInput = document.getElementById('char_saver_lorebook_select');
     const newLorebookNameInput = document.getElementById('char_saver_new_lorebook_name');
     const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
-    const decisionProfileInput = document.getElementById('char_saver_decision_profile');
+    const decisionBaseUrlInput = document.getElementById('char_saver_decision_base_url');
+    const decisionModelInput = document.getElementById('char_saver_decision_model');
+    const decisionApiKeyInput = document.getElementById('char_saver_decision_api_key');
     const decisionApiModeInput = document.getElementById('char_saver_decision_api_mode');
     const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
@@ -405,10 +430,26 @@ async function renderSettings() {
         });
     }
 
-    if (decisionProfileInput) {
-        refreshDecisionProfileSelect(decisionProfileInput);
-        decisionProfileInput.addEventListener('change', () => {
-            settings.decisionProfileId = decisionProfileInput.value || '';
+    if (decisionBaseUrlInput) {
+        decisionBaseUrlInput.value = settings.decisionConnection?.baseUrl || '';
+        decisionBaseUrlInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, baseUrl: decisionBaseUrlInput.value };
+            saveSettings();
+        });
+    }
+
+    if (decisionModelInput) {
+        decisionModelInput.value = settings.decisionConnection?.model || '';
+        decisionModelInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, model: decisionModelInput.value };
+            saveSettings();
+        });
+    }
+
+    if (decisionApiKeyInput) {
+        decisionApiKeyInput.value = settings.decisionConnection?.apiKey || '';
+        decisionApiKeyInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, apiKey: decisionApiKeyInput.value };
             saveSettings();
         });
     }
@@ -1008,27 +1049,8 @@ function findCharacterStem(worldData, characterName) {
 }
 
 /**
- * The connection profile used for decision requests: the configured profile,
- * or the currently selected profile of the Connection Manager.
- */
-function getDecisionProfileId() {
-    if (settings.decisionProfileId) return settings.decisionProfileId;
-    return extension_settings?.connectionManager?.selectedProfile || null;
-}
-
-/**
- * The full profile object of the decision profile, when available.
- */
-function getDecisionProfile() {
-    const profileId = getDecisionProfileId();
-    if (!profileId) return null;
-    const profiles = extension_settings?.connectionManager?.profiles || [];
-    return profiles.find(profile => profile.id === profileId) || null;
-}
-
-/**
  * Flattens an error and its `cause` chain into one readable message, e.g.
- * "API request failed: Not Found" (the host wraps request errors with a cause).
+ * "API request failed: Not Found".
  */
 function formatDecisionError(error) {
     const parts = [];
@@ -1042,28 +1064,40 @@ function formatDecisionError(error) {
 }
 
 /**
- * Resolves the host's ConnectionManagerRequestService lazily. The service is
- * reached through the extension context so the extension also loads on
- * SillyTavern versions where the named export of shared.js differs; a missing
- * service yields a clear error instead of a module-load failure.
+ * The decision model's own connection (base URL, model, API key), stored in
+ * the extension settings. Fully independent of SillyTavern's connection
+ * profiles and secret store.
  */
-function getConnectionManagerRequestService() {
-    try {
-        const service = typeof getContext === 'function'
-            ? getContext()?.ConnectionManagerRequestService
-            : null;
-        if (service) return service;
-    } catch (error) {
-        console.warn(`[${MODULE_NAME}] Could not resolve ConnectionManagerRequestService from context:`, error);
-    }
-    if (typeof SillyTavern !== 'undefined' && typeof SillyTavern.getContext === 'function') {
-        return SillyTavern.getContext()?.ConnectionManagerRequestService ?? null;
-    }
-    return null;
+function getDecisionConnection() {
+    return {
+        baseUrl: String(settings.decisionConnection?.baseUrl || '').replace(/\/+$/, ''),
+        model: String(settings.decisionConnection?.model || ''),
+        apiKey: String(settings.decisionConnection?.apiKey || ''),
+    };
 }
 
 /**
- * Builds the decision question messages (system + user) for a character.
+ * Resolves how and where the decision request is sent, based on the decision
+ * connection's base URL:
+ * - base URL ending in /systemone or /decisions (auto): that endpoint directly,
+ *   used by decision models like Jev on OpenRouter or NanoGPT
+ * - mode 'decisions'/'systemone': {baseUrl}/decisions or {baseUrl}/systemone
+ * - mode 'chat' (default): {baseUrl}/chat/completions (OpenAI-compatible)
+ */
+function resolveDecisionEndpoint() {
+    const { baseUrl } = getDecisionConnection();
+    const modeSetting = settings.decisionApiMode || 'auto';
+    if (!baseUrl) return { mode: 'chat', url: null };
+    if (/\/systemone$/i.test(baseUrl)) return { mode: 'systemone', url: baseUrl };
+    if (/\/decisions$/i.test(baseUrl)) return { mode: 'decisions', url: baseUrl };
+    if (modeSetting === 'decisions' || modeSetting === 'systemone') {
+        return { mode: modeSetting, url: `${baseUrl}/${modeSetting}` };
+    }
+    return { mode: 'chat', url: `${baseUrl}/chat/completions` };
+}
+
+/**
+ * Builds the decision question messages (system + user) for chat mode.
  */
 function buildDecisionMessages(characterName, existingStem, updateContent) {
     const userPrompt = [
@@ -1091,32 +1125,11 @@ function parseDecisionAnswer(content) {
 }
 
 /**
- * Resolves how the decision request is sent for a profile:
- * - 'systemone' / 'decisions': call the Decisions/System One API directly
- *   (POST {base}/systemone or /decisions with typed questions + state), as
- *   used by decision models like Jev on OpenRouter or NanoGPT. A base URL
- *   that already ends in /systemone or /decisions is used as the endpoint.
- * - 'chat': chat completions via the host's ConnectionManagerRequestService.
- * 'auto' picks the Decisions API when the URL suffix says so, else chat.
- */
-function resolveDecisionEndpoint(profile) {
-    const url = String(profile?.['api-url'] || '').replace(/\/+$/, '');
-    const modeSetting = settings.decisionApiMode || 'auto';
-    if (!url) return { mode: 'chat', url: null };
-    if (/\/systemone$/i.test(url)) return { mode: 'systemone', url };
-    if (/\/decisions$/i.test(url)) return { mode: 'decisions', url };
-    if (modeSetting === 'decisions' || modeSetting === 'systemone') {
-        return { mode: modeSetting, url: `${url}/${modeSetting}` };
-    }
-    return { mode: 'chat', url: null };
-}
-
-/**
  * Builds the typed-question payload for the Decisions/System One APIs.
  * The question is a "noul": the probability that the statement is true.
  * System One takes `state` as an object, Decisions as a string.
  */
-function buildDecisionsPayload(profile, mode, characterName, existingStem, updateContent) {
+function buildDecisionsPayload(mode, characterName, existingStem, updateContent) {
     const question = {
         type: 'noul',
         instructions: 'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character?',
@@ -1145,7 +1158,8 @@ function buildDecisionsPayload(profile, mode, characterName, existingStem, updat
                 updateContent,
             ].join('\n'),
     };
-    if (profile?.model) payload.model = profile.model;
+    const model = getDecisionConnection().model;
+    if (model) payload.model = model;
     return payload;
 }
 
@@ -1167,105 +1181,75 @@ function parseDecisionsResponse(json) {
 }
 
 /**
- * Reads the profile's API key via the host secret store. The server only
- * exposes key values when allowKeysExposure is enabled; otherwise null.
+ * POSTs a JSON body to the decision endpoint and returns the parsed JSON.
+ * Throws an Error with the provider's message (plus status) on failure.
  */
-async function findProfileSecretValue(profile) {
-    const secretId = profile?.['secret-id'];
-    if (!secretId) return null;
-    for (const key of Object.values(SECRET_KEYS)) {
-        const value = await findSecret(key, secretId);
-        if (value) return value;
-    }
-    return null;
-}
-
-/**
- * Calls a Decisions/System One endpoint directly (decision models like Jev
- * are not reachable through the chat-completions route, which always appends
- * /chat/completions to the base URL).
- */
-async function sendDecisionsRequest(endpoint, profile, characterName, existingStem, updateContent) {
-    const apiKey = await findProfileSecretValue(profile);
-    const headers = {
-        'Content-Type': 'application/json',
-        ...getRequestHeaders({ omitContentType: true }),
-    };
+async function postDecisionRequest(url, body) {
+    const { apiKey } = getDecisionConnection();
+    const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const response = await fetch(endpoint.url, {
+    const response = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(buildDecisionsPayload(profile, endpoint.mode, characterName, existingStem, updateContent)),
+        body: JSON.stringify(body),
     });
     const json = await response.json().catch(() => null);
     if (!response.ok || json?.error) {
         const message = String(json?.error?.message || `HTTP ${response.status}`);
         const authHint = (response.status === 401 || response.status === 403)
-            ? ' (the API key could not be read client-side; enable allowKeysExposure in config.yaml or use chat mode)'
+            ? ' (check the API key in the decision connection)'
             : '';
         throw new Error(`${message}${authHint}`);
     }
-    return { endpoint, ...parseDecisionsResponse(json) };
+    return json;
 }
 
 /**
- * Sends one decision request through the given profile and returns the raw
- * answer plus the parsed decision. Shared by the update gating and the
- * manual test hook.
+ * Sends one decision request through the extension's own decision connection
+ * and returns the raw answer plus the parsed decision. Shared by the update
+ * gating and the manual test hook.
  */
-async function sendDecisionRequest(service, profileId, characterName, existingStem, updateContent) {
-    const profile = getDecisionProfile();
-    const endpoint = resolveDecisionEndpoint(profile);
-    if (endpoint.mode !== 'chat') {
-        return { profileId, mode: endpoint.mode, url: endpoint.url,
-            ...await sendDecisionsRequest(endpoint, profile, characterName, existingStem, updateContent) };
+async function sendDecisionRequest(characterName, existingStem, updateContent) {
+    const endpoint = resolveDecisionEndpoint();
+    if (!endpoint.url) {
+        throw new Error('No base URL configured for the decision model (set it in the extension settings)');
+    }
+    if (endpoint.mode === 'chat') {
+        const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
+            ? settings.decisionMaxTokens : 512;
+        const body = {
+            messages: buildDecisionMessages(characterName, existingStem, updateContent),
+            max_tokens: maxTokens,
+        };
+        const model = getDecisionConnection().model;
+        if (model) body.model = model;
+        const json = await postDecisionRequest(endpoint.url, body);
+        const content = json?.choices?.[0]?.message?.content ?? '';
+        return { mode: 'chat', url: endpoint.url, raw: String(content), confirmed: parseDecisionAnswer(content) };
     }
 
-    const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
-        ? settings.decisionMaxTokens : 512;
-    const messages = buildDecisionMessages(characterName, existingStem, updateContent);
-    // constructPrompt converts the messages to a plain string for text
-    // completion APIs and returns them unchanged for chat completion APIs.
-    const prompt = typeof service.constructPrompt === 'function'
-        ? service.constructPrompt(messages, profileId)
-        : messages;
-    const response = await service.sendRequest(
-        profileId,
-        prompt,
-        maxTokens,
-        { stream: false, extractData: true, includePreset: true, includeInstruct: false },
-    );
-    const raw = response && typeof response === 'object' && 'content' in response
-        ? String(response.content ?? '') : String(response ?? '');
-    return { profileId, mode: 'chat', raw, confirmed: parseDecisionAnswer(raw) };
+    const body = buildDecisionsPayload(endpoint.mode, characterName, existingStem, updateContent);
+    const json = await postDecisionRequest(endpoint.url, body);
+    return { mode: endpoint.mode, url: endpoint.url, ...parseDecisionsResponse(json) };
 }
 
 /**
  * Asks the decision LLM whether the update is a relevant extension of the
- * existing character stem. Only an explicit YES confirms; errors and missing
- * profiles count as "not confirmed".
+ * existing character stem. Only an explicit confirmation activates the entry;
+ * errors and missing configuration count as "not confirmed".
  */
 async function askDecisionModel(characterName, existingStem, updateContent) {
-    const profileId = getDecisionProfileId();
-    if (!profileId) {
-        console.warn(`[${MODULE_NAME}] Decision model enabled but no connection profile is selected`);
+    if (!getDecisionConnection().baseUrl) {
+        console.warn(`[${MODULE_NAME}] Decision model enabled but no base URL is configured`);
         if (typeof toastr !== 'undefined') {
-            toastr.warning('Decision model is enabled but no connection profile is selected. The update entry stays deactivated.', MODULE_NAME);
-        }
-        return false;
-    }
-    const service = getConnectionManagerRequestService();
-    if (!service) {
-        console.error(`[${MODULE_NAME}] ConnectionManagerRequestService is not available (Connection Manager missing or unsupported SillyTavern version)`);
-        if (typeof toastr !== 'undefined') {
-            toastr.error('The decision model is unavailable: Connection Manager request service not found. The update entry stays deactivated.', MODULE_NAME);
+            toastr.warning('Decision model is enabled but no connection is configured (set Base URL, Model, API key). The update entry stays deactivated.', MODULE_NAME);
         }
         return false;
     }
 
     try {
-        const { raw, confirmed } = await sendDecisionRequest(service, profileId, characterName, existingStem, updateContent);
-        console.log(`[${MODULE_NAME}] Decision model '${profileId}' for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${raw.slice(0, 120)})`);
+        const { mode, raw, confirmed } = await sendDecisionRequest(characterName, existingStem, updateContent);
+        console.log(`[${MODULE_NAME}] Decision model (${mode}) for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${raw.slice(0, 120)})`);
         return confirmed;
     } catch (error) {
         const message = formatDecisionError(error);
@@ -1277,59 +1261,51 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
     }
 }
 
-// Shown when a decision request fails, to make profile misconfiguration
-// (wrong base URL, model id, API key) obvious from the test button.
-const DECISION_ERROR_HINT = 'Check the profile\'s API, Base URL, API key and Model ID. '
-    + 'Chat-completion endpoints get "/chat/completions" appended automatically by SillyTavern. '
-    + 'Decision models (e.g. Jev/System One, Decisions API on OpenRouter/NanoGPT) are called directly at '
-    + '"/api/v1/systemone" or "/api/v1/decisions" — set the profile Base URL to the API root '
-    + '(e.g. https://openrouter.ai/api/v1) or to the endpoint itself, and pick the matching API mode. '
-    + 'Reading the profile\'s API key client-side may require allowKeysExposure in config.yaml.';
+// Shown when a decision request fails, to make misconfiguration (wrong base
+// URL, model, API key) obvious from the test button.
+const DECISION_ERROR_HINT = 'Check the decision connection above: Base URL, Model and API key. '
+    + 'In chat mode "/chat/completions" is appended to the base URL automatically '
+    + '(e.g. use https://openrouter.ai/api/v1). Decision models (e.g. Jev/System One, Decisions API on '
+    + 'OpenRouter/NanoGPT) are called directly at "/api/v1/systemone" or "/api/v1/decisions" — set the '
+    + 'base URL to the API root or to the endpoint itself, and pick the matching API mode.';
 
 /**
  * Manual test hook for the decision model: sends a sample relevance question
- * to the configured connection profile and shows the raw answer plus the
- * parsed decision. Returns a result object for tests.
+ * through the extension's own decision connection and shows the raw answer
+ * plus the parsed decision. Returns a result object for tests.
  */
 async function testDecisionModel() {
-    const profileId = getDecisionProfileId();
-    const service = getConnectionManagerRequestService();
-    const profile = getDecisionProfile();
-    const profileInfo = {
-        profileId: profileId || null,
-        profileName: profile?.name || null,
-        model: profile?.model || null,
-        api: profile?.api || null,
-        apiUrl: profile?.['api-url'] || null,
+    const connection = getDecisionConnection();
+    const endpoint = resolveDecisionEndpoint();
+    const connectionInfo = {
+        baseUrl: connection.baseUrl || null,
+        model: connection.model || null,
+        hasApiKey: !!connection.apiKey,
     };
-    if (!profileId || !service) {
-        const error = !profileId
-            ? 'No connection profile selected (choose one above or in the Connection Manager).'
-            : 'Connection Manager request service not available.';
+    if (!connection.baseUrl) {
+        const error = 'No decision connection configured (set Base URL, Model and API key in the settings above).';
         console.warn(`[${MODULE_NAME}] Decision model test failed: ${error}`);
         if (typeof toastr !== 'undefined') toastr.error(error, MODULE_NAME);
-        return { ok: false, error, ...profileInfo };
+        return { ok: false, error, ...connectionInfo, mode: endpoint.mode, url: endpoint.url };
     }
 
     const sampleStem = 'Name: Test Dummy\nRole: test subject\nDescription: A sample character used only to test the decision model.';
     const sampleUpdate = '<npc_update name="Test Dummy">Test Dummy learns a completely new skill.</npc_update>';
 
-    const endpoint = resolveDecisionEndpoint(profile);
-    const profileLine = `<p><b>Profile:</b> ${escapeHtml(profile?.name || String(profileId))} (${escapeHtml(String(profileId))})`
-        + `${profile?.model ? ` — <b>Model:</b> ${escapeHtml(String(profile.model))}` : ''}`
-        + `${profile?.api ? ` — <b>API:</b> ${escapeHtml(String(profile.api))}` : ''}`
-        + `${profile?.['api-url'] ? ` — <b>Base URL:</b> ${escapeHtml(String(profile['api-url']))}` : ''}</p>`
+    const connectionLine = `<p><b>Base URL:</b> ${escapeHtml(connection.baseUrl)}`
+        + `${connection.model ? ` — <b>Model:</b> ${escapeHtml(connection.model)}` : ''}`
+        + ` — <b>API key:</b> ${connection.apiKey ? 'set' : 'missing'}</p>`
         + `<p><b>Mode:</b> ${escapeHtml(endpoint.mode)}${endpoint.url ? ` — <b>Endpoint:</b> ${escapeHtml(endpoint.url)}` : ''}</p>`;
 
     try {
-        const result = await sendDecisionRequest(service, profileId, 'Test Dummy', sampleStem, sampleUpdate);
-        console.log(`[${MODULE_NAME}] Decision model test on '${profileId}' (${result.mode}): ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
+        const result = await sendDecisionRequest('Test Dummy', sampleStem, sampleUpdate);
+        console.log(`[${MODULE_NAME}] Decision model test (${result.mode} ${result.url}): ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
         if (typeof toastr !== 'undefined') {
-            toastr.info(`Decision model '${profile?.name || profileId}' answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
+            toastr.info(`Decision model answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
         }
         await callGenericPopup(
             `<h3>Decision model test</h3>`
-            + profileLine
+            + connectionLine
             + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}`
             + (typeof result.noul === 'number' ? ` — noul ${result.noul}` : '') + `</p>`
             + `<p><b>Raw response:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(result.raw)}</pre>`,
@@ -1337,21 +1313,21 @@ async function testDecisionModel() {
             '',
             { wide: true, large: true, okButton: 'Close' }
         );
-        return { ok: true, ...profileInfo, mode: result.mode, url: result.url || null, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed };
+        return { ok: true, ...connectionInfo, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed };
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
         if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${message}`, MODULE_NAME);
         await callGenericPopup(
             `<h3>Decision model test failed</h3>`
-            + profileLine
+            + connectionLine
             + `<p><b>Error:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(message)}</pre>`
             + `<p><small>${escapeHtml(DECISION_ERROR_HINT)}</small></p>`,
             POPUP_TYPE.TEXT,
             '',
             { wide: true, large: true, okButton: 'Close' }
         );
-        return { ok: false, error: message, hint: DECISION_ERROR_HINT, ...profileInfo };
+        return { ok: false, error: message, hint: DECISION_ERROR_HINT, ...connectionInfo, mode: endpoint.mode, url: endpoint.url };
     }
 }
 
@@ -1433,19 +1409,6 @@ async function deleteRecentEntry(worldName, uid) {
     });
 }
 
-/**
- * Populates the decision-profile dropdown with "(currently selected profile)"
- * plus all connection profiles of the Connection Manager.
- */
-function refreshDecisionProfileSelect(select) {
-    if (!select) return;
-    const profiles = extension_settings?.connectionManager?.profiles || [];
-    const options = ['<option value="">(currently selected profile)</option>']
-        .concat([...profiles].sort((a, b) => String(a.name).localeCompare(String(b.name)))
-            .map(profile => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)}</option>`));
-    select.innerHTML = options.join('');
-    select.value = settings.decisionProfileId || '';
-}
 
 /**
  * Renders the recent-entries list into the settings menu, with per-entry
@@ -2112,24 +2075,20 @@ if (typeof globalThis !== 'undefined') {
         isDuplicateUpdate,
         isUpdateCommentForCharacter,
         findCharacterStem,
-        getDecisionProfileId,
-        getDecisionProfile,
         formatDecisionError,
-        getConnectionManagerRequestService,
+        getDecisionConnection,
         resolveDecisionEndpoint,
         buildDecisionMessages,
         buildDecisionsPayload,
         parseDecisionAnswer,
         parseDecisionsResponse,
+        postDecisionRequest,
         sendDecisionRequest,
-        sendDecisionsRequest,
-        findProfileSecretValue,
         askDecisionModel,
         testDecisionModel,
         recordRecentEntry,
         deleteRecentEntry,
         setRecentEntryDisabled,
         renderRecentEntries,
-        refreshDecisionProfileSelect,
     };
 }

@@ -35,13 +35,17 @@ function setup(customSettings = {}, initialWorlds = {}) {
         },
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
         callGenericPopup: async () => true,
-        getRequestHeaders: () => ({ 'X-CSRF-Token': 'test-token' }),
-        SECRET_KEYS: { CUSTOM: 'api_key_custom', OPENROUTER: 'api_key_openrouter', NANOGPT: 'api_key_nanogpt' },
-        findSecret: async (key, id) => (id === 'sec-1' ? 'sk-test-key' : null),
         fetch: async (url, options) => {
             (context.__fetchCalls ||= []).push({ url, options });
             const responder = context.__fetchResponder;
             if (responder) return responder(url, options);
+            if (String(url).endsWith('/chat/completions')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ choices: [{ message: { content: context.__decisionAnswer ?? 'NO' } }] }),
+                };
+            }
             return {
                 ok: true,
                 status: 200,
@@ -84,21 +88,6 @@ function setup(customSettings = {}, initialWorlds = {}) {
         saveMetadata: async () => { calls.metadata++; },
         saveChatConditional: async () => { calls.chat++; },
         updateWorldInfoList() {},
-    });
-    // The extension resolves the decision-model service lazily via getContext().
-    context.__requestService = {
-        sendRequest: async (...args) => {
-            (context.__decisionCalls ||= []).push(args);
-            return { content: context.__decisionAnswer ?? 'NO' };
-        },
-        constructPrompt: (messages, profileId) => {
-            (context.__constructCalls ||= []).push({ messages, profileId });
-            return context.__constructed ?? messages;
-        },
-    };
-    context.getContext = () => ({
-        ConnectionManagerRequestService: context.__requestService,
-        extensionSettings: context.extension_settings,
     });
     vm.runInContext(source, context);
     return { api: context.CharacterSaver, context, world: worlds.Test, worlds, calls, element, handlers };
@@ -1150,8 +1139,10 @@ test('word-identical update is stored only once and does not advance counters (s
 
 // --- Decision model via connection profile ----------------------------------
 
+const decisionConn = { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' };
+
 test('decision model YES activates the update entry; prompt contains stem and update', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' }, { Test: { entries: {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
     } } });
     env.context.__decisionAnswer = 'YES';
@@ -1159,11 +1150,15 @@ test('decision model YES activates the update entry; prompt contains stem and up
     await env.api.processUpdates(0);
     const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
     assert.equal(updateEntry.disable, false);
-    assert.equal(env.context.__decisionCalls.length, 1);
-    assert.equal(env.context.__decisionCalls[0][0], 'p1');
-    assert.equal(env.context.__decisionCalls[0][1][0].role, 'system');
-    assert.match(env.context.__decisionCalls[0][1][1].content, /Alice stem\./);
-    assert.match(env.context.__decisionCalls[0][1][1].content, /Learns to fly\./);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    const call = env.context.__fetchCalls[0];
+    assert.equal(call.url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(call.options.headers.Authorization, 'Bearer sk-test-key');
+    const body = JSON.parse(call.options.body);
+    assert.equal(body.model, 'jev-latest');
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[1].content, /Alice stem\./);
+    assert.match(body.messages[1].content, /Learns to fly\./);
     const recent = env.context.extension_settings.characterSaver.recentEntries;
     assert.equal(recent[0].kind, 'update');
     assert.equal(recent[0].disabled, false);
@@ -1171,9 +1166,9 @@ test('decision model YES activates the update entry; prompt contains stem and up
 
 test('decision model NO, non-YES or API error keeps the update entry deactivated', async () => {
     for (const answer of ['NO', 'Maybe', 'error']) {
-        const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+        const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
         if (answer === 'error') {
-            env.context.__requestService = { sendRequest: async () => { throw new Error('api down'); } };
+            env.context.__fetchResponder = async () => { throw new Error('api down'); };
         } else {
             env.context.__decisionAnswer = answer;
         }
@@ -1186,25 +1181,19 @@ test('decision model NO, non-YES or API error keeps the update entry deactivated
     }
 });
 
-test('decision model falls back to the selected profile and stays deactivated without any profile', async () => {
+test('decision model without a configured connection stays deactivated and makes no request', async () => {
     const env = setup({ useDecisionModel: true });
-    assert.equal(env.api.getDecisionProfileId(), 'p1');
-    env.context.__decisionAnswer = 'YES';
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">First.</npc_update>', true) });
     await env.api.processUpdates(0);
-    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, false);
-
-    const noProfile = setup({ useDecisionModel: true });
-    noProfile.context.extension_settings.connectionManager.selectedProfile = null;
-    assert.equal(noProfile.api.getDecisionProfileId(), null);
-    noProfile.context.chat.push({ mes: wrap('<npc_update name="Alice">Second.</npc_update>', true) });
-    await noProfile.api.processUpdates(0);
-    assert.equal(noProfile.context.__decisionCalls, undefined);
-    assert.equal(Object.values(noProfile.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Base URL/);
 });
 
 test('decision model gates separate numbered update entries individually', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1', separateUpdateEntries: true });
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, separateUpdateEntries: true });
     env.context.__decisionAnswer = 'YES';
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">One.</npc_update>', true) });
     await env.api.processUpdates(0);
@@ -1223,7 +1212,7 @@ test('decision model is off by default and entries stay active without any LLM c
     await env.api.processUpdates(0);
     const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
     assert.ok(!updateEntry.disable);
-    assert.equal(env.context.__decisionCalls, undefined);
+    assert.equal(env.context.__fetchCalls, undefined);
 });
 
 // --- Recent entries menu: list, deactivate, delete ---------------------------
@@ -1267,23 +1256,29 @@ test('recent entries log is capped and newest first', async () => {
     assert.equal(saved[49].characterName, 'N10');
 });
 
-test('settings render exposes decision profile options and the recent entries menu entry', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+test('settings render exposes the decision connection fields and the recent entries menu entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-x' } });
     await vm.runInContext('renderSettings()', env.context);
     const drawer = env.element('#char-saver-settings');
     assert.ok(drawer.innerHTML.includes('char_saver_test_decision_model'));
     assert.ok(drawer.innerHTML.includes('char_saver_recent_entries_button'));
+    assert.ok(drawer.innerHTML.includes('char_saver_decision_base_url'));
     const toggle = env.element('char_saver_use_decision_model');
     assert.equal(toggle.checked, true);
-    const select = env.element('char_saver_decision_profile');
-    assert.ok(select.innerHTML.includes('(currently selected profile)'));
-    assert.ok(select.innerHTML.includes('<option value="p1">JEV</option>'));
-    assert.equal(select.value, 'p1');
+    const baseUrl = env.element('char_saver_decision_base_url');
+    assert.equal(baseUrl.value, 'https://openrouter.ai/api/v1/systemone');
+    assert.equal(env.element('char_saver_decision_model').value, 'jev-latest');
+    assert.equal(env.element('char_saver_decision_api_key').value, 'sk-x');
+    assert.equal(env.element('char_saver_decision_api_mode').value, 'auto');
     assert.equal(env.element('char_saver_decision_max_tokens').value, 512);
 
-    select.value = '';
-    select.listeners.change();
-    assert.equal(env.context.extension_settings.characterSaver.decisionProfileId, '');
+    baseUrl.value = 'https://api.nano-gpt.com/api/v1';
+    baseUrl.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionConnection.baseUrl, 'https://api.nano-gpt.com/api/v1');
+    const mode = env.element('char_saver_decision_api_mode');
+    mode.value = 'decisions';
+    mode.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.decisionApiMode, 'decisions');
     toggle.checked = false;
     toggle.listeners.change();
     assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
@@ -1419,42 +1414,45 @@ test('duplicate detection also matches legacy numbered entries', async () => {
 
 // --- Decision model: event path and test hook -------------------------------
 
-test('decision model works through the real MESSAGE_RECEIVED event path', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+test('decision model works through the real MESSAGE_RECEIVED event path (chat mode)', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
     env.context.__decisionAnswer = 'YES';
     env.context.chat.push({ mes: wrap('<npc name="Alice">Stem.</npc>') + '\n' + wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
     await env.handlers.message(0);
     const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
     assert.equal(updateEntry.disable, false);
-    assert.equal(env.context.__decisionCalls.length, 1);
-    assert.equal(env.context.__decisionCalls[0][0], 'p1');
-    // constructPrompt is used so text-completion profiles receive a string prompt
-    assert.equal(env.context.__constructCalls.length, 1);
-    assert.equal(env.context.__constructCalls[0].profileId, 'p1');
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(env.context.chat[0].mes, '');
 });
 
-test('text-completion style profiles receive the constructed prompt string', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    env.context.__decisionAnswer = 'YES';
-    env.context.__constructed = 'TC PROMPT STRING';
-    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
-    await env.api.processUpdates(0);
-    assert.equal(env.context.__decisionCalls[0][1], 'TC PROMPT STRING');
-    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, false);
-});
-
-test('testDecisionModel hook sends a sample question and reports the parsed answer', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+test('chat mode posts OpenAI-style messages to {baseUrl}/chat/completions', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
     env.context.__decisionAnswer = 'YES';
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, true);
-    assert.equal(result.profileId, 'p1');
+    assert.equal(result.mode, 'chat');
+    assert.equal(result.url, 'https://openrouter.ai/api/v1/chat/completions');
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.ok(Array.isArray(body.messages));
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[1].content, /Test Dummy/);
+    assert.equal(body.max_tokens, 512);
+});
+
+test('testDecisionModel hook sends a sample question and reports the parsed answer', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'chat');
     assert.equal(result.confirmed, true);
     assert.equal(result.raw, 'YES');
-    const sent = env.context.__decisionCalls[0];
-    assert.equal(sent[0], 'p1');
-    const userContent = sent[1][1].content;
+    assert.equal(result.baseUrl, 'https://openrouter.ai/api/v1');
+    assert.equal(result.model, 'jev-latest');
+    assert.equal(result.hasApiKey, true);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    const userContent = body.messages[1].content;
     assert.match(userContent, /Test Dummy/);
     assert.match(userContent, /sample character/);
     assert.match(userContent, /learns a completely new skill/);
@@ -1465,32 +1463,20 @@ test('testDecisionModel hook sends a sample question and reports the parsed answ
     assert.equal(negative.confirmed, false);
 });
 
-test('testDecisionModel reports errors instead of throwing', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    env.context.__requestService = { sendRequest: async () => { throw new Error('api down'); } };
+test('testDecisionModel reports errors instead of throwing; missing key sends no Authorization header', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__fetchResponder = async () => { throw new Error('api down'); };
     const failed = await env.api.testDecisionModel();
     assert.equal(failed.ok, false);
     assert.match(failed.error, /api down/);
-    assert.equal(failed.profileId, 'p1');
+    assert.equal(failed.baseUrl, 'https://openrouter.ai/api/v1');
 
-    // No profile configured at all
-    const noProfile = setup({ useDecisionModel: true });
-    noProfile.context.extension_settings.connectionManager.selectedProfile = null;
-    const noProfileResult = await noProfile.api.testDecisionModel();
-    assert.equal(noProfileResult.ok, false);
-    assert.equal(noProfileResult.profileId, null);
-
-    // Service missing entirely (old SillyTavern without Connection Manager service)
-    const noService = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    noService.context.getContext = () => ({});
-    assert.equal(noService.api.getConnectionManagerRequestService(), null);
-    const noServiceResult = await noService.api.testDecisionModel();
-    assert.equal(noServiceResult.ok, false);
-    assert.match(noServiceResult.error, /not available/);
-    // update gating stays deactivated when the service is missing
-    noService.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
-    await noService.api.processUpdates(0);
-    assert.equal(Object.values(noService.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+    const noKey = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1', model: 'm', apiKey: '' } });
+    noKey.context.__decisionAnswer = 'YES';
+    const okNoKey = await noKey.api.testDecisionModel();
+    assert.equal(okNoKey.ok, true);
+    assert.equal(okNoKey.hasApiKey, false);
+    assert.equal(noKey.context.__fetchCalls[0].options.headers.Authorization, undefined);
 });
 
 test('decision answer parsing only accepts an explicit YES', async () => {
@@ -1513,63 +1499,44 @@ test('formatDecisionError flattens the host error cause chain (e.g. 404 Not Foun
     assert.equal(env.api.formatDecisionError(null), 'Unknown error');
 });
 
-test('testDecisionModel reports profile details and the chained cause on API errors', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    // Mimic the host: shared.js wraps request errors as Error('API request failed', { cause })
-    env.context.__requestService = {
-        sendRequest: async () => { throw new Error('API request failed', { cause: new Error('Not Found') }); },
-    };
+test('testDecisionModel reports connection details and HTTP errors with status', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__fetchResponder = async () => ({
+        ok: false, status: 404,
+        json: async () => ({ error: { code: 404, message: 'Not Found' } }),
+    });
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, false);
-    assert.equal(result.error, 'API request failed: Not Found');
-    assert.match(result.hint, /chat\/completions/);
-    assert.equal(result.profileId, 'p1');
-    assert.equal(result.profileName, 'JEV');
+    assert.match(result.error, /Not Found/);
+    assert.equal(result.mode, 'systemone');
+    assert.equal(result.url, 'https://openrouter.ai/api/v1/systemone');
     assert.equal(result.model, 'jev-latest');
-    assert.equal(result.apiUrl, 'https://openrouter.ai/api/v1');
-
-    // Success case also carries the profile details
-    env.context.__requestService = {
-        sendRequest: async () => ({ content: 'YES' }),
-        constructPrompt: messages => messages,
-    };
-    const ok = await env.api.testDecisionModel();
-    assert.equal(ok.ok, true);
-    assert.equal(ok.confirmed, true);
-    assert.equal(ok.profileName, 'JEV');
-    assert.equal(ok.apiUrl, 'https://openrouter.ai/api/v1');
+    assert.match(result.hint, /chat\/completions/);
 });
 
-// --- Decision model via Decisions/System One API (Jev-style) ----------------
-
-test('resolveDecisionEndpoint detects systemone/decisions URLs and appends otherwise', () => {
-    const env = setup();
-    const profile = url => ({ 'api-url': url });
-    const resolve = (e, p) => JSON.stringify(e.api.resolveDecisionEndpoint(p));
-    assert.equal(resolve(env, profile('https://openrouter.ai/api/v1/systemone')),
+test('resolveDecisionEndpoint resolves from the own base URL and API mode', () => {
+    const conn = baseUrl => ({ decisionConnection: { baseUrl, model: 'm', apiKey: 'k' } });
+    const resolve = e => JSON.stringify(e.api.resolveDecisionEndpoint());
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1/systemone'))),
         JSON.stringify({ mode: 'systemone', url: 'https://openrouter.ai/api/v1/systemone' }));
-    assert.equal(resolve(env, profile('https://api.nano-gpt.com/api/v1/decisions')),
+    assert.equal(resolve(setup(conn('https://api.nano-gpt.com/api/v1/decisions'))),
         JSON.stringify({ mode: 'decisions', url: 'https://api.nano-gpt.com/api/v1/decisions' }));
-    assert.equal(resolve(env, profile('https://openrouter.ai/api/v1')),
-        JSON.stringify({ mode: 'chat', url: null }));
-    assert.equal(resolve(env, profile('https://openrouter.ai/api/v1/')),
-        JSON.stringify({ mode: 'chat', url: null }));
-    assert.equal(resolve(env, profile('')), JSON.stringify({ mode: 'chat', url: null }));
-
-    const envDecisions = setup({ decisionApiMode: 'decisions' });
-    assert.equal(resolve(envDecisions, profile('https://openrouter.ai/api/v1')),
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1'))),
+        JSON.stringify({ mode: 'chat', url: 'https://openrouter.ai/api/v1/chat/completions' }));
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1/'))),
+        JSON.stringify({ mode: 'chat', url: 'https://openrouter.ai/api/v1/chat/completions' }));
+    assert.equal(resolve(setup(conn(''))), JSON.stringify({ mode: 'chat', url: null }));
+    assert.equal(resolve(setup({ ...conn('https://openrouter.ai/api/v1'), decisionApiMode: 'decisions' })),
         JSON.stringify({ mode: 'decisions', url: 'https://openrouter.ai/api/v1/decisions' }));
-    const envSystemone = setup({ decisionApiMode: 'systemone' });
-    assert.equal(resolve(envSystemone, profile('https://api.nano-gpt.com/api/v1')),
+    assert.equal(resolve(setup({ ...conn('https://api.nano-gpt.com/api/v1'), decisionApiMode: 'systemone' })),
         JSON.stringify({ mode: 'systemone', url: 'https://api.nano-gpt.com/api/v1/systemone' }));
-    // explicit mode does not override an already-explicit endpoint URL
-    assert.equal(resolve(envDecisions, profile('https://openrouter.ai/api/v1/systemone')),
+    // an already-explicit endpoint URL wins over the mode
+    assert.equal(resolve(setup({ ...conn('https://openrouter.ai/api/v1/systemone'), decisionApiMode: 'decisions' })),
         JSON.stringify({ mode: 'systemone', url: 'https://openrouter.ai/api/v1/systemone' }));
 });
 
-test('systemone profile URL is called directly with a typed noul question and Bearer key', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    env.context.extension_settings.connectionManager.profiles[0]['api-url'] = 'https://openrouter.ai/api/v1/systemone';
+test('systemone base URL is called directly with a typed noul question and Bearer key', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
     env.context.__noul = 0.96;
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, true);
@@ -1590,28 +1557,26 @@ test('systemone profile URL is called directly with a typed noul question and Be
     assert.ok(body.questions.relevant_update.criteria.true);
     assert.equal(body.state.character, 'Test Dummy');
     assert.match(body.state.proposed_update, /new skill/);
-    // chat-completion service must not be used in this mode
-    assert.equal(env.context.__decisionCalls, undefined);
 });
 
 test('decisions mode appends /decisions to the base URL and uses a string state', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1', decisionApiMode: 'decisions' });
-    env.context.extension_settings.connectionManager.profiles[0]['api-url'] = 'https://api.nano-gpt.com/api/v1';
+    const env = setup({ useDecisionModel: true, decisionApiMode: 'decisions', decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' } });
     env.context.__noul = 0.8;
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, true);
     assert.equal(result.mode, 'decisions');
     assert.equal(result.url, 'https://api.nano-gpt.com/api/v1/decisions');
     assert.equal(result.confirmed, true);
+    assert.equal(env.context.__fetchCalls[0].options.headers.Authorization, 'Bearer sk-nano');
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.equal(typeof body.state, 'string');
     assert.match(body.state, /Test Dummy/);
     assert.equal(body.questions.relevant_update.criteria, undefined);
+    assert.equal(body.model, 'liquid/d1.2');
 });
 
 test('noul below the threshold does not confirm; HTTP errors are reported with status', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1', decisionNoulThreshold: 0.7 });
-    env.context.extension_settings.connectionManager.profiles[0]['api-url'] = 'https://openrouter.ai/api/v1/systemone';
+    const env = setup({ useDecisionModel: true, decisionNoulThreshold: 0.7, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
     env.context.__noul = 0.6;
     const low = await env.api.testDecisionModel();
     assert.equal(low.ok, true);
@@ -1630,28 +1595,34 @@ test('noul below the threshold does not confirm; HTTP errors are reported with s
     const unauthorized = await env.api.testDecisionModel();
     assert.equal(unauthorized.ok, false);
     assert.match(unauthorized.error, /HTTP 401/);
-    assert.match(unauthorized.error, /allowKeysExposure/);
+    assert.match(unauthorized.error, /API key/);
 });
 
 test('decision gating through the event path uses the systemone endpoint and threshold', async () => {
-    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
-    env.context.extension_settings.connectionManager.profiles[0]['api-url'] = 'https://openrouter.ai/api/v1/systemone';
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
     env.context.__noul = 0.9;
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
     await env.handlers.message(0);
     let updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
     assert.equal(updateEntry.disable, false);
     assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/systemone');
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.match(body.state.existing_stem, /\(none\)/);
     assert.match(body.state.proposed_update, /Learns to fly/);
 
-    // Below threshold: entry stays deactivated
-    const env2 = setup({ useDecisionModel: true, decisionProfileId: 'p1', decisionNoulThreshold: 0.95 });
-    env2.context.extension_settings.connectionManager.profiles[0]['api-url'] = 'https://openrouter.ai/api/v1/systemone';
+    const env2 = setup({ useDecisionModel: true, decisionNoulThreshold: 0.95, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
     env2.context.__noul = 0.9;
     env2.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true) });
     await env2.handlers.message(0);
     updateEntry = Object.values(env2.world.entries).find(e => e.comment === 'Update for Alice');
     assert.equal(updateEntry.disable, true);
+});
+
+test('old decisionProfileId setting migrates base URL and model from the connection profile', () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    const conn = env.context.extension_settings.characterSaver.decisionConnection;
+    assert.equal(conn.baseUrl, 'https://openrouter.ai/api/v1');
+    assert.equal(conn.model, 'jev-latest');
+    assert.equal('decisionProfileId' in env.context.extension_settings.characterSaver, false);
 });

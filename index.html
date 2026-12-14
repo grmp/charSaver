@@ -88,9 +88,20 @@
                     <small>When enabled, update entries are saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character.</small>
                 </div>
                 <div class="marginBot5">
-                    <label for="char_saver_decision_profile">Connection Profile</label>
-                    <select id="char_saver_decision_profile" class="text_pole"></select>
-                    <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
+                    <label>Decision Connection (own, independent of SillyTavern profiles)</label>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_base_url">Base URL</label>
+                        <input id="char_saver_decision_base_url" class="text_pole" type="text" placeholder="https://openrouter.ai/api/v1">
+                        <small>API root. A URL ending in /systemone or /decisions is used as that endpoint directly (auto mode). The API key is stored in the extension settings.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_model">Model</label>
+                        <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest">
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_api_key">API Key</label>
+                        <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                    </div>
                 </div>
                 <div class="marginBot5">
                     <label for="char_saver_decision_api_mode">Decision API Mode</label>
@@ -116,7 +127,7 @@
                         <i class="fa-solid fa-vial"></i>
                         <span>Test decision model</span>
                     </div>
-                    <small>Sends a sample relevance question to the configured connection profile and shows the raw answer plus the parsed YES/NO.</small>
+                    <small>Sends a sample relevance question through the decision connection above and shows the raw answer plus the parsed YES/NO (or noul).</small>
                 </div>
             </div>
 
