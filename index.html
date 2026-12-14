@@ -79,6 +79,40 @@
             <hr class="sysHR">
 
             <div class="marginBot5">
+                <label>Decision Model (Update Activation)</label>
+                <div class="marginBot5">
+                    <label class="checkbox_label" for="char_saver_use_decision_model">
+                        <input id="char_saver_use_decision_model" type="checkbox">
+                        <span>Use a decision model for updates</span>
+                    </label>
+                    <small>When enabled, update entries are saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_profile">Connection Profile</label>
+                    <select id="char_saver_decision_profile" class="text_pole"></select>
+                    <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
+                    <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
+                </div>
+            </div>
+
+            <hr class="sysHR">
+
+            <div class="marginBot5">
+                <label>Recent Entries</label>
+                <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
+                    <i class="fa-solid fa-clock-rotate-left"></i>
+                    <span>Show recent entries</span>
+                </div>
+                <small>Shows the last captured character and update entries. Entries can be deactivated or deleted directly in the lorebook from this list.</small>
+                <div id="char_saver_recent_entries" class="marginTop5"></div>
+            </div>
+
+            <hr class="sysHR">
+
+            <div class="marginBot5">
                 <label>Info</label>
                 <p class="margin0">
                     Character Saver automatically creates chat lorebook entries for characters introduced by the AI:

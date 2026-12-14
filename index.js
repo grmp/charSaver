@@ -21,6 +21,16 @@ const defaultSettings = {
     // Lorebook settings
     lorebookScope: 'chat',
     characterLorebooks: {},
+
+    // Decision model: a connection profile's LLM decides whether an update is a
+    // relevant extension of the existing character. Update entries are saved
+    // deactivated and only activated when the decision model confirms.
+    useDecisionModel: false,
+    decisionProfileId: '', // Empty: use the currently selected connection profile
+    decisionMaxTokens: 512,
+
+    // Log of the most recently captured entries (shown via the menu entry)
+    recentEntries: [],
 };
 
 // Current settings (will be loaded from extension_settings)
@@ -69,6 +79,7 @@ import {
     saveWorldInfo,
     createNewWorldInfo,
     deleteWorldInfo,
+    deleteWorldInfoEntry,
     updateWorldInfoList,
 } from '../../../../scripts/world-info.js';
 
@@ -85,6 +96,10 @@ import {
     callGenericPopup,
     POPUP_TYPE,
 } from '../../../../scripts/popup.js';
+
+import {
+    ConnectionManagerRequestService,
+} from '../../../../scripts/extensions/shared.js';
 
 console.log(`[${MODULE_NAME}] All imports successful`);
 
@@ -205,6 +220,40 @@ async function renderSettings() {
             <hr class="sysHR">
 
             <div class="marginBot5">
+                <label>Decision Model (Update Activation)</label>
+                <div class="marginBot5">
+                    <label class="checkbox_label" for="char_saver_use_decision_model">
+                        <input id="char_saver_use_decision_model" type="checkbox">
+                        <span>Use a decision model for updates</span>
+                    </label>
+                    <small>When enabled, update entries are saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_profile">Connection Profile</label>
+                    <select id="char_saver_decision_profile" class="text_pole"></select>
+                    <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
+                    <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
+                </div>
+            </div>
+
+            <hr class="sysHR">
+
+            <div class="marginBot5">
+                <label>Recent Entries</label>
+                <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
+                    <i class="fa-solid fa-clock-rotate-left"></i>
+                    <span>Show recent entries</span>
+                </div>
+                <small>Shows the last captured character and update entries. Entries can be deactivated or deleted directly in the lorebook from this list.</small>
+                <div id="char_saver_recent_entries" class="marginTop5"></div>
+            </div>
+
+            <hr class="sysHR">
+
+            <div class="marginBot5">
                 <label>Info</label>
                 <p class="margin0">
                     Character Saver automatically creates chat lorebook entries for characters introduced by the AI:
@@ -229,6 +278,10 @@ async function renderSettings() {
     const lorebookScopeInput = document.getElementById('char_saver_lorebook_scope');
     const lorebookSelectInput = document.getElementById('char_saver_lorebook_select');
     const newLorebookNameInput = document.getElementById('char_saver_new_lorebook_name');
+    const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
+    const decisionProfileInput = document.getElementById('char_saver_decision_profile');
+    const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
+    const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
 
     if (lorebookScopeInput) {
         lorebookScopeInput.value = settings.lorebookScope === 'character' ? 'character' : 'chat';
@@ -306,6 +359,40 @@ async function renderSettings() {
             saveSettings();
         });
     }
+
+    if (decisionToggleInput) {
+        decisionToggleInput.checked = settings.useDecisionModel === true;
+        decisionToggleInput.addEventListener('change', () => {
+            settings.useDecisionModel = decisionToggleInput.checked;
+            saveSettings();
+        });
+    }
+
+    if (decisionProfileInput) {
+        refreshDecisionProfileSelect(decisionProfileInput);
+        decisionProfileInput.addEventListener('change', () => {
+            settings.decisionProfileId = decisionProfileInput.value || '';
+            saveSettings();
+        });
+    }
+
+    if (decisionMaxTokensInput) {
+        decisionMaxTokensInput.value = settings.decisionMaxTokens;
+        decisionMaxTokensInput.addEventListener('input', () => {
+            const value = Number(decisionMaxTokensInput.value);
+            settings.decisionMaxTokens = Number.isSafeInteger(value) && value > 0 ? value : 512;
+            saveSettings();
+        });
+    }
+
+    if (recentEntriesButton) {
+        recentEntriesButton.addEventListener('click', () => {
+            recentEntriesVisible = !recentEntriesVisible;
+            renderRecentEntries();
+        });
+    }
+
+    renderRecentEntries();
 
     console.log(`[${MODULE_NAME}] Settings UI rendered`);
 }
@@ -782,6 +869,291 @@ function refreshLorebookSelect(select) {
     select.value = current && world_names.includes(current) ? current : '';
 }
 
+// Maximum number of captured entries kept in the recent-entries log.
+const MAX_RECENT_ENTRIES = 50;
+
+const DECISION_SYSTEM_PROMPT = 'You are a strict decision model for a lorebook (world info). '
+    + 'Decide whether a proposed update is a relevant extension of the existing character. '
+    + 'Answer only with YES or NO.';
+
+// Whether the recent-entries list is currently shown in the settings menu.
+let recentEntriesVisible = false;
+
+/**
+ * Normalizes text for word-identical comparison: whitespace runs collapse to
+ * single spaces and the ends are trimmed, so formatting-only differences do not
+ * hide a duplicate.
+ */
+function normalizeForDuplicateCheck(text) {
+    return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Short single-line preview for the recent-entries list.
+ */
+function previewText(text, max = 200) {
+    return normalizeForDuplicateCheck(text).slice(0, max);
+}
+
+/**
+ * Returns true when any entry in the lorebook already has word-identical content.
+ */
+function isDuplicateContent(worldData, content) {
+    const normalized = normalizeForDuplicateCheck(content);
+    if (!normalized) return false;
+    return Object.values(worldData.entries || {})
+        .some(entry => normalizeForDuplicateCheck(entry.content) === normalized);
+}
+
+/**
+ * Matches both update title formats (current and legacy) for a character.
+ */
+function isUpdateCommentForCharacter(comment, characterName) {
+    if (comment === `Update for ${characterName}`) return true;
+    const name = escapeRegExp(characterName);
+    return new RegExp(`^Update ${name} #[1-9]\\d*$`).test(comment)
+        || new RegExp(`^Update #[1-9]\\d* for ${name}$`).test(comment);
+}
+
+/**
+ * Returns true when the update content is already stored verbatim (word-identical)
+ * in an update entry of this character, either as the whole entry (separate mode)
+ * or as an appended chunk (append mode).
+ */
+function isDuplicateUpdate(worldData, characterName, updateContent) {
+    const normalized = normalizeForDuplicateCheck(updateContent);
+    if (!normalized) return false;
+    for (const entry of Object.values(worldData.entries || {})) {
+        if (!isUpdateCommentForCharacter(entry.comment || '', characterName)) continue;
+        const existing = normalizeForDuplicateCheck(entry.content);
+        if (existing && (existing === normalized || existing.includes(normalized))) return true;
+    }
+    return false;
+}
+
+/**
+ * Collects the existing character stem: the character entry plus all of its
+ * update entries. Used as the reference for the decision model.
+ */
+function findCharacterStem(worldData, characterName) {
+    const parts = [];
+    for (const entry of Object.values(worldData.entries || {})) {
+        if (entry.comment === `Character: ${characterName}`
+            || isUpdateCommentForCharacter(entry.comment || '', characterName)) {
+            if (entry.content) parts.push(entry.content);
+        }
+    }
+    return parts.join('\n');
+}
+
+/**
+ * The connection profile used for decision requests: the configured profile,
+ * or the currently selected profile of the Connection Manager.
+ */
+function getDecisionProfileId() {
+    if (settings.decisionProfileId) return settings.decisionProfileId;
+    return extension_settings?.connectionManager?.selectedProfile || null;
+}
+
+/**
+ * Asks the decision LLM whether the update is a relevant extension of the
+ * existing character stem. Only an explicit YES confirms; errors and missing
+ * profiles count as "not confirmed".
+ */
+async function askDecisionModel(characterName, existingStem, updateContent) {
+    const profileId = getDecisionProfileId();
+    if (!profileId) {
+        console.warn(`[${MODULE_NAME}] Decision model enabled but no connection profile is selected`);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('Decision model is enabled but no connection profile is selected. The update entry stays deactivated.', MODULE_NAME);
+        }
+        return false;
+    }
+
+    const userPrompt = [
+        `Character: ${characterName}`,
+        '',
+        'Existing character (stem):',
+        existingStem || '(none)',
+        '',
+        'Proposed update:',
+        updateContent,
+        '',
+        'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character? Answer only with YES or NO.',
+    ].join('\n');
+
+    const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
+        ? settings.decisionMaxTokens : 512;
+
+    try {
+        const response = await ConnectionManagerRequestService.sendRequest(
+            profileId,
+            [
+                { role: 'system', content: DECISION_SYSTEM_PROMPT },
+                { role: 'user', content: userPrompt },
+            ],
+            maxTokens,
+            { stream: false, extractData: true, includePreset: true, includeInstruct: false },
+        );
+        const content = response && typeof response === 'object' && 'content' in response
+            ? String(response.content ?? '') : String(response ?? '');
+        const confirmed = /^\s*yes\b/i.test(content);
+        console.log(`[${MODULE_NAME}] Decision model '${profileId}' for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${content.slice(0, 120)})`);
+        return confirmed;
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] Decision model request failed:`, error);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('The decision model request failed. The update entry stays deactivated.', MODULE_NAME);
+        }
+        return false;
+    }
+}
+
+/**
+ * Records a captured entry in the recent-entries log (newest first, capped).
+ */
+function recordRecentEntry(entry) {
+    if (!Array.isArray(settings.recentEntries)) settings.recentEntries = [];
+    settings.recentEntries.unshift(entry);
+    if (settings.recentEntries.length > MAX_RECENT_ENTRIES) {
+        settings.recentEntries.length = MAX_RECENT_ENTRIES;
+    }
+    saveSettings();
+}
+
+/**
+ * Updates the disabled flag of a logged recent entry after a lorebook change.
+ */
+function updateRecentEntryState(worldName, uid, disabled) {
+    const entry = (Array.isArray(settings.recentEntries) ? settings.recentEntries : [])
+        .find(item => item.worldName === worldName && item.uid === uid);
+    if (entry) {
+        entry.disabled = !!disabled;
+        saveSettings();
+    }
+}
+
+/**
+ * Removes an entry from the recent-entries log.
+ */
+function removeRecentEntry(worldName, uid) {
+    if (!Array.isArray(settings.recentEntries)) return;
+    settings.recentEntries = settings.recentEntries.filter(item => !(item.worldName === worldName && item.uid === uid));
+    saveSettings();
+}
+
+/**
+ * Deactivates or activates a lorebook entry directly (kill switch semantics:
+ * toggle `disable` and save).
+ */
+async function setRecentEntryDisabled(worldName, uid, disabled) {
+    return queueWorldWrite(worldName, async () => {
+        try {
+            const worldData = structuredClone(await loadWorldInfo(worldName));
+            const entry = worldData?.entries?.[uid];
+            if (!entry) return false;
+            entry.disable = !!disabled;
+            await saveWorldInfo(worldName, worldData, true);
+            updateRecentEntryState(worldName, uid, entry.disable);
+            updateWorldInfoList();
+            console.log(`[${MODULE_NAME}] Entry ${uid} in '${worldName}' ${entry.disable ? 'deactivated' : 'activated'}`);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to ${disabled ? 'deactivate' : 'activate'} entry ${uid} in '${worldName}':`, error);
+            return false;
+        }
+    });
+}
+
+/**
+ * Deletes a lorebook entry directly and drops it from the recent-entries log.
+ */
+async function deleteRecentEntry(worldName, uid) {
+    return queueWorldWrite(worldName, async () => {
+        try {
+            const worldData = structuredClone(await loadWorldInfo(worldName));
+            if (!worldData) return false;
+            const deleted = await deleteWorldInfoEntry(worldData, uid, { silent: true });
+            if (!deleted) return false;
+            await saveWorldInfo(worldName, worldData, true);
+            removeRecentEntry(worldName, uid);
+            updateWorldInfoList();
+            console.log(`[${MODULE_NAME}] Deleted entry ${uid} from '${worldName}'`);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to delete entry ${uid} from '${worldName}':`, error);
+            return false;
+        }
+    });
+}
+
+/**
+ * Populates the decision-profile dropdown with "(currently selected profile)"
+ * plus all connection profiles of the Connection Manager.
+ */
+function refreshDecisionProfileSelect(select) {
+    if (!select) return;
+    const profiles = extension_settings?.connectionManager?.profiles || [];
+    const options = ['<option value="">(currently selected profile)</option>']
+        .concat([...profiles].sort((a, b) => String(a.name).localeCompare(String(b.name)))
+            .map(profile => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)}</option>`));
+    select.innerHTML = options.join('');
+    select.value = settings.decisionProfileId || '';
+}
+
+/**
+ * Renders the recent-entries list into the settings menu, with per-entry
+ * deactivate/activate and delete buttons.
+ */
+function renderRecentEntries() {
+    const container = document.getElementById('char_saver_recent_entries');
+    if (!container) return;
+    if (!recentEntriesVisible) {
+        container.innerHTML = '';
+        return;
+    }
+    const entries = Array.isArray(settings.recentEntries) ? settings.recentEntries : [];
+    if (entries.length === 0) {
+        container.innerHTML = '<small>No entries captured yet.</small>';
+        return;
+    }
+    container.innerHTML = entries.map((entry, index) => `
+<div class="char-saver-recent-entry marginBot5" data-index="${index}">
+    <div>
+        <b>${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</b>
+        ${escapeHtml(entry.characterName || '')} — ${escapeHtml(entry.comment || '')}
+        ${entry.disabled ? '<em>(deactivated)</em>' : ''}
+    </div>
+    <small>${escapeHtml(entry.preview || '')}</small>
+    <div>
+        <button class="menu_button char-saver-recent-toggle" data-index="${index}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
+        <button class="menu_button char-saver-recent-delete" data-index="${index}">Delete</button>
+    </div>
+</div>`).join('');
+
+    const buttons = typeof container.querySelectorAll === 'function'
+        ? container.querySelectorAll('button[data-index]') : [];
+    for (const button of buttons) {
+        button.addEventListener('click', async () => {
+            const entry = (Array.isArray(settings.recentEntries) ? settings.recentEntries : [])[Number(button.dataset.index)];
+            if (!entry) return;
+            if (button.classList.contains('char-saver-recent-delete')) {
+                const confirmed = await callGenericPopup(
+                    `Delete the lorebook entry "${entry.comment || entry.uid}" from "${entry.worldName}"?`,
+                    POPUP_TYPE.CONFIRM,
+                    '',
+                    { okButton: 'Delete' }
+                );
+                if (!confirmed) return;
+                await deleteRecentEntry(entry.worldName, entry.uid);
+            } else {
+                await setRecentEntryDisabled(entry.worldName, entry.uid, !entry.disabled);
+            }
+            renderRecentEntries();
+        });
+    }
+}
+
 /**
  * Gets or creates the lorebook used for saving characters.
  */
@@ -870,6 +1242,13 @@ async function createLorebookEntry(worldName, characterName, description, proces
                 return false;
             }
 
+            // Word-identical entries are not taken over; the block still counts
+            // as processed because its content is already stored.
+            if (isDuplicateContent(worldData, description)) {
+                console.log(`[${MODULE_NAME}] Skipping word-identical entry for '${characterName}' (already stored in '${worldName}')`);
+                return true;
+            }
+
             console.log(`[${MODULE_NAME}] World Info loaded, entries before:`, Object.keys(worldData.entries || {}).length);
 
             const newEntry = createWorldInfoEntry(worldName, worldData);
@@ -914,6 +1293,16 @@ async function createLorebookEntry(worldName, characterName, description, proces
             console.log(`[${MODULE_NAME}] Saving World Info with`, Object.keys(worldData.entries || {}).length, 'entries');
 
             await saveWorldInfo(worldName, worldData, true);
+
+            recordRecentEntry({
+                worldName,
+                uid: newEntry.uid,
+                kind: 'character',
+                characterName,
+                comment: newEntry.comment,
+                preview: previewText(description),
+                disabled: !!newEntry.disable,
+            });
 
             console.log(`[${MODULE_NAME}] World Info saved successfully for: ${characterName}`);
             return true;
@@ -972,14 +1361,26 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 return false;
             }
 
+            // Word-identical updates are not taken over; the block still counts
+            // as processed because its content is already stored.
+            if (isDuplicateUpdate(worldData, characterName, updateContent)) {
+                console.log(`[${MODULE_NAME}] Skipping word-identical update for '${characterName}' (already stored in '${worldName}')`);
+                return true;
+            }
+
+            const decisionMode = settings.useDecisionModel === true;
+
             const number = separateUpdates ? nextUpdateNumber(worldData, worldName, characterName) : null;
             const existingEntry = separateUpdates ? null : findUpdateEntry(worldData, characterName);
 
+            let targetEntry;
             if (existingEntry) {
                 // Append to existing entry
                 existingEntry.constant = false;
                 existingEntry.vectorized = true;
+                if (decisionMode) existingEntry.disable = true;
                 existingEntry.content += '\n' + updateContent;
+                targetEntry = existingEntry;
                 console.log(`[${MODULE_NAME}] Appended to existing update entry for '${characterName}'`);
             } else {
                 // Create new entry
@@ -995,6 +1396,8 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 newEntry.depth = 4;
                 newEntry.probability = 100;
                 newEntry.position = 0;
+                if (decisionMode) newEntry.disable = true;
+                targetEntry = newEntry;
                 console.log(`[${MODULE_NAME}] Created new update entry for '${characterName}'`);
             }
 
@@ -1006,6 +1409,39 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 settings.updateEntryCounters.push({ worldName, characterName, lastNumber: number });
                 saveSettings();
             }
+
+            // The decision model gates activation: the update entry stays
+            // deactivated unless the LLM confirms it extends the character stem.
+            let activated = !decisionMode;
+            if (decisionMode && processing.canProcess()) {
+                const confirmed = await askDecisionModel(
+                    characterName,
+                    findCharacterStem(worldData, characterName),
+                    updateContent
+                );
+                if (confirmed && processing.canProcess()) {
+                    const freshData = structuredClone(await loadWorldInfo(worldName));
+                    const freshEntry = freshData && separateUpdates
+                        ? Object.values(freshData.entries || {}).find(entry => entry.comment === `Update ${characterName} #${number}`)
+                        : freshData && findUpdateEntry(freshData, characterName);
+                    if (freshEntry) {
+                        freshEntry.disable = false;
+                        await saveWorldInfo(worldName, freshData, true);
+                        activated = true;
+                    }
+                }
+            }
+
+            recordRecentEntry({
+                worldName,
+                uid: targetEntry.uid,
+                kind: 'update',
+                characterName,
+                comment: targetEntry.comment,
+                preview: previewText(updateContent),
+                disabled: !activated,
+            });
+
             console.log(`[${MODULE_NAME}] World Info saved successfully for update: ${characterName}`);
             return true;
         } catch (error) {
@@ -1269,5 +1705,17 @@ if (typeof globalThis !== 'undefined') {
         refreshLorebookSelect,
         createOrUpdateLorebookEntry,
         processUpdates,
+        normalizeForDuplicateCheck,
+        isDuplicateContent,
+        isDuplicateUpdate,
+        isUpdateCommentForCharacter,
+        findCharacterStem,
+        getDecisionProfileId,
+        askDecisionModel,
+        recordRecentEntry,
+        deleteRecentEntry,
+        setRecentEntryDisabled,
+        renderRecentEntries,
+        refreshDecisionProfileSelect,
     };
 }

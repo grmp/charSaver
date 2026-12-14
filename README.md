@@ -15,6 +15,9 @@ A SillyTavern extension that automatically creates chat lorebook entries when th
   - `**John Doe**`
   - `<npc name="John Doe">...</npc>` and `<npc_update name="John Doe">...</npc_update>` inside the configured delimiters
 - Auto-creates a lorebook if none exists (names never contain ":")
+- **Duplicate protection**: Word-identical entries are detected before saving and not stored again (whitespace-only differences still count as identical); the delimiter block is still removed because the content is already in the lorebook
+- **Decision model**: Optionally gates update entries through an LLM of a SillyTavern connection profile. The update entry is saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character
+- **Recent entries**: A menu entry in the extension settings lists the last captured character/update entries and allows deactivating or deleting them directly in the lorebook
 - Shows toast notifications when characters are added or updated
 
 ## Installation
@@ -204,6 +207,10 @@ The extension settings can be found in **Extensions → Character Saver**:
 - **Character Update Start Delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
 - **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off)
 - **Character Update End Delimiter**: Marks the end of a character update (default: `update character end -->`)
+- **Use a decision model for updates**: When enabled, every update entry is first saved deactivated (`disable`). The extension then asks the selected connection profile's LLM whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on a YES answer is the entry activated. Errors or a missing profile leave the entry deactivated. (default: off)
+- **Connection Profile**: The connection profile whose LLM acts as the decision model. "(currently selected profile)" uses the active profile of SillyTavern's Connection Manager (default)
+- **Decision Max Tokens**: Maximum tokens for the decision request (default: 512)
+- **Show recent entries**: Lists the last captured entries (newest first, up to 50). Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook
 
 ## Troubleshooting
 

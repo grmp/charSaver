@@ -14,8 +14,10 @@ function setup(customSettings = {}, initialWorlds = {}) {
     const handlers = {};
     const elements = new Map();
     const element = id => {
-        if (!elements.has(id)) elements.set(id, { value: '', checked: false, listeners: {},
-            classList: { toggle() {} },
+        if (!elements.has(id)) elements.set(id, { value: '', checked: false, innerHTML: '', dataset: {}, style: {}, listeners: {},
+            classList: { toggle() {}, contains: () => false },
+            querySelector: () => null,
+            querySelectorAll: () => [],
             addEventListener(type, handler) { this.listeners[type] = handler; } });
         return elements.get(id);
     };
@@ -24,7 +26,23 @@ function setup(customSettings = {}, initialWorlds = {}) {
         document: { querySelector: element, getElementById: element },
         saveSettingsDebounced() { calls.settings++; },
         console: { log() {}, warn() {}, debug() {}, error() {} },
-        extension_settings: { characterSaver: customSettings },
+        extension_settings: {
+            characterSaver: customSettings,
+            connectionManager: { profiles: [{ id: 'p1', name: 'Decision' }], selectedProfile: 'p1' },
+        },
+        POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
+        callGenericPopup: async () => true,
+        ConnectionManagerRequestService: {
+            sendRequest: async (...args) => {
+                (context.__decisionCalls ||= []).push(args);
+                return { content: context.__decisionAnswer ?? 'NO' };
+            },
+        },
+        deleteWorldInfoEntry: async (data, uid) => {
+            if (!data || !data.entries || !(uid in data.entries)) return false;
+            delete data.entries[uid];
+            return true;
+        },
         eventSource: { on(type, handler) { handlers[type] = handler; } },
         event_types: { APP_READY: 'ready', CHAT_CHANGED: 'chat', MESSAGE_RECEIVED: 'message' },
         chat: [], chat_metadata: { characterSaverWorld: 'Test', world_info: 'Test' }, METADATA_KEY: 'world_info', name2: 'Hero',
@@ -364,11 +382,22 @@ test('closing comment cleanup supports append mode and explicit comment delimite
     const env = setup({ updateEndDelimiter: '<!-- update character end -->' });
     const content = '<npc_update name="Solene">Update.</npc_update>';
     const block = `<!-- update character start\n${content}\n<!-- update character end -->`;
-    for (let i = 0; i < 2; i++) {
-        env.context.chat.push({ mes: block });
-        await env.api.processUpdates(i);
-    }
-    assert.equal(env.world.entries[0].content, `${content}\n${content}`);
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(0);
+    assert.equal(env.world.entries[0].content, content);
+    assert.equal(env.context.chat[0].mes, '');
+    // A word-identical block is a duplicate: not appended again, but still cleaned up.
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(1);
+    assert.equal(env.world.entries[0].content, content);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[1].mes, '');
+    // A changed block is appended normally.
+    const changed = '<npc_update name="Solene">Update again.</npc_update>';
+    env.context.chat.push({ mes: `<!-- update character start\n${changed}\n<!-- update character end -->` });
+    await env.api.processUpdates(2);
+    assert.equal(env.world.entries[0].content, `${content}\n${changed}`);
+    assert.equal(env.context.chat[2].mes, '');
 });
 
 test('custom non-comment delimiters preserve trailing comment openers and inner delimiter text', () => {
@@ -1056,4 +1085,194 @@ test('failed rollback is reported without modifying the destination chat', async
     assert.equal(await env.api.createLorebookFromInput('New book'), null);
     assert.equal(env.context.chat_metadata.world_info, 'Test');
     assert.equal(warnings.length, 1);
+});
+
+// --- Duplicate detection (word-identical entries are not taken over) --------
+
+test('word-identical character block is not saved twice but is still removed from the message', async () => {
+    const env = setup();
+    const block = wrap('<npc name="Alice">Description.</npc>');
+    env.context.chat.push({ mes: block });
+    await env.api.processMessage(0);
+    assert.equal(env.calls.save, 1);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    env.context.chat.push({ mes: `Intro\n${block}` });
+    await env.api.processMessage(1);
+    assert.equal(env.calls.save, 1);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    assert.equal(env.context.chat[1].mes, 'Intro');
+});
+
+test('whitespace-only differences still count as word-identical duplicates', async () => {
+    const env = setup();
+    assert.equal(env.api.normalizeForDuplicateCheck('  a \n b\tc '), 'a b c');
+    env.world.entries[0] = { uid: 0, comment: 'Update for Alice', content: '<npc_update name="Alice">Line one.\nLine two.</npc_update>' };
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line two.</npc_update>'), true);
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line three.</npc_update>'), false);
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Bob', '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), false);
+    assert.equal(env.api.isDuplicateContent(env.world, 'unrelated'), false);
+    assert.equal(env.api.isDuplicateContent(env.world, '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), true);
+});
+
+test('word-identical update is stored only once and does not advance counters (separate mode)', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const block = wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true);
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(0);
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(1);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1']);
+    assert.equal(env.world.entries[0].content, '<npc_update name="Alice">Learns to fly.</npc_update>');
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[1].mes, '');
+    assert.equal(JSON.stringify(env.context.extension_settings.characterSaver.updateEntryCounters),
+        JSON.stringify([{ worldName: 'Test', characterName: 'Alice', lastNumber: 1 }]));
+});
+
+// --- Decision model via connection profile ----------------------------------
+
+test('decision model YES activates the update entry; prompt contains stem and update', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, false);
+    assert.equal(env.context.__decisionCalls.length, 1);
+    assert.equal(env.context.__decisionCalls[0][0], 'p1');
+    assert.equal(env.context.__decisionCalls[0][1][0].role, 'system');
+    assert.match(env.context.__decisionCalls[0][1][1].content, /Alice stem\./);
+    assert.match(env.context.__decisionCalls[0][1][1].content, /Learns to fly\./);
+    const recent = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(recent[0].kind, 'update');
+    assert.equal(recent[0].disabled, false);
+});
+
+test('decision model NO, non-YES or API error keeps the update entry deactivated', async () => {
+    for (const answer of ['NO', 'Maybe', 'error']) {
+        const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+        if (answer === 'error') {
+            env.context.ConnectionManagerRequestService = { sendRequest: async () => { throw new Error('api down'); } };
+        } else {
+            env.context.__decisionAnswer = answer;
+        }
+        env.context.chat.push({ mes: wrap(`<npc_update name="Alice">Update ${answer}.</npc_update>`, true) });
+        await env.api.processUpdates(0);
+        const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+        assert.equal(updateEntry.disable, true);
+        assert.equal(env.context.extension_settings.characterSaver.recentEntries[0].disabled, true);
+        assert.equal(env.context.chat[0].mes, '');
+    }
+});
+
+test('decision model falls back to the selected profile and stays deactivated without any profile', async () => {
+    const env = setup({ useDecisionModel: true });
+    assert.equal(env.api.getDecisionProfileId(), 'p1');
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">First.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, false);
+
+    const noProfile = setup({ useDecisionModel: true });
+    noProfile.context.extension_settings.connectionManager.selectedProfile = null;
+    assert.equal(noProfile.api.getDecisionProfileId(), null);
+    noProfile.context.chat.push({ mes: wrap('<npc_update name="Alice">Second.</npc_update>', true) });
+    await noProfile.api.processUpdates(0);
+    assert.equal(noProfile.context.__decisionCalls, undefined);
+    assert.equal(Object.values(noProfile.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+});
+
+test('decision model gates separate numbered update entries individually', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1', separateUpdateEntries: true });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">One.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__decisionAnswer = 'NO';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Two.</npc_update>', true) });
+    await env.api.processUpdates(1);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, false);
+    assert.equal(env.world.entries[1].comment, 'Update Alice #2');
+    assert.equal(env.world.entries[1].disable, true);
+});
+
+test('decision model is off by default and entries stay active without any LLM call', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Plain.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.ok(!updateEntry.disable);
+    assert.equal(env.context.__decisionCalls, undefined);
+});
+
+// --- Recent entries menu: list, deactivate, delete ---------------------------
+
+test('captured character and update entries are logged and can be deactivated and deleted', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Description.</npc>') + '\n' + wrap('<npc_update name="Alice">Grows.</npc_update>', true) });
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    const saved = () => env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved().length, 2);
+    assert.equal(saved()[0].kind, 'update');
+    assert.equal(saved()[0].characterName, 'Alice');
+    assert.equal(saved()[1].kind, 'character');
+    const updateUid = saved()[0].uid;
+
+    assert.equal(await env.api.setRecentEntryDisabled('Test', updateUid, true), true);
+    assert.equal(env.world.entries[updateUid].disable, true);
+    assert.equal(saved().find(e => e.uid === updateUid).disabled, true);
+    assert.equal(await env.api.setRecentEntryDisabled('Test', updateUid, false), true);
+    assert.equal(env.world.entries[updateUid].disable, false);
+
+    assert.equal(await env.api.deleteRecentEntry('Test', updateUid), true);
+    assert.equal(updateUid in env.world.entries, false);
+    assert.equal(saved().some(e => e.uid === updateUid), false);
+    assert.equal(saved().length, 1);
+
+    assert.equal(await env.api.deleteRecentEntry('Test', 999), false);
+    assert.equal(await env.api.setRecentEntryDisabled('Test', 999, true), false);
+});
+
+test('recent entries log is capped and newest first', async () => {
+    const env = setup();
+    for (let i = 0; i < 60; i++) {
+        env.context.chat.push({ mes: wrap(`<npc name="N${i}">D${i}</npc>`) });
+        await env.api.processMessage(i);
+    }
+    const saved = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved.length, 50);
+    assert.equal(saved[0].characterName, 'N59');
+    assert.equal(saved[49].characterName, 'N10');
+});
+
+test('settings render exposes decision profile options and the recent entries menu entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    await vm.runInContext('renderSettings()', env.context);
+    const toggle = env.element('char_saver_use_decision_model');
+    assert.equal(toggle.checked, true);
+    const select = env.element('char_saver_decision_profile');
+    assert.ok(select.innerHTML.includes('(currently selected profile)'));
+    assert.ok(select.innerHTML.includes('<option value="p1">Decision</option>'));
+    assert.equal(select.value, 'p1');
+    assert.equal(env.element('char_saver_decision_max_tokens').value, 512);
+
+    select.value = '';
+    select.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.decisionProfileId, '');
+    toggle.checked = false;
+    toggle.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
+
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Text</npc>') });
+    await env.api.processMessage(0);
+    const button = env.element('char_saver_recent_entries_button');
+    button.listeners.click();
+    const list = env.element('char_saver_recent_entries');
+    assert.ok(list.innerHTML.includes('Character'));
+    assert.ok(list.innerHTML.includes('Alice'));
+    button.listeners.click();
+    assert.equal(env.element('char_saver_recent_entries').innerHTML, '');
 });

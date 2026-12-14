@@ -42,6 +42,18 @@ aus der angezeigten Nachricht.
 - **Fehler konservativ behandeln:** Fehlgeschlagene Saves ändern weder Lorebook noch Nachricht;
   nur erfolgreich gespeicherte Blöcke werden entfernt. "All NPC" wird als geteilter
   Constant-Eintrag (order 98, vectorized aus) gepflegt.
+- **Duplikatprüfung vor dem Speichern:** `isDuplicateContent` / `isDuplicateUpdate`
+  vergleichen whitespace-normalisierte Inhalte; wortgleiche Einträge werden nicht erneut
+  gespeichert, ihr Block gilt aber als verarbeitet (Inhalt ist ja bereits persistiert).
+- **Decision Model:** Über `ConnectionManagerRequestService.sendRequest(profileId, ...)`
+  (`scripts/extensions/shared.js`) wird ein Connection Profile als LLM gefragt, ob ein
+  Update eine relevante Erweiterung des Charakterstamms ist. Update-Einträge werden bei
+  aktivem Decision Model mit `disable: true` gespeichert und nur bei YES aktiviert
+  (Feld `disable` ist der Kill-Switch in `world-info.js`).
+- **Recent Entries:** Jeder erfolgreiche Save wird in `settings.recentEntries`
+  (max. 50, neuste zuerst) protokolliert. Der Menüeintrag "Show recent entries" in den
+  Extension-Settings listet sie und erlaubt Deaktivieren (`setRecentEntryDisabled`) bzw.
+  Löschen (`deleteRecentEntry` via `deleteWorldInfoEntry`) direkt im Lorebook.
 - **Konfiguration pro Chat oder pro Charakterkarte:** Lorebook-Auswahl via
   `chat_metadata.characterSaverWorld` (Scope `chat`) oder
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<datei>`
