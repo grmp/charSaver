@@ -32,12 +32,6 @@ function setup(customSettings = {}, initialWorlds = {}) {
         },
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
         callGenericPopup: async () => true,
-        ConnectionManagerRequestService: {
-            sendRequest: async (...args) => {
-                (context.__decisionCalls ||= []).push(args);
-                return { content: context.__decisionAnswer ?? 'NO' };
-            },
-        },
         deleteWorldInfoEntry: async (data, uid) => {
             if (!data || !data.entries || !(uid in data.entries)) return false;
             delete data.entries[uid];
@@ -74,6 +68,21 @@ function setup(customSettings = {}, initialWorlds = {}) {
         saveMetadata: async () => { calls.metadata++; },
         saveChatConditional: async () => { calls.chat++; },
         updateWorldInfoList() {},
+    });
+    // The extension resolves the decision-model service lazily via getContext().
+    context.__requestService = {
+        sendRequest: async (...args) => {
+            (context.__decisionCalls ||= []).push(args);
+            return { content: context.__decisionAnswer ?? 'NO' };
+        },
+        constructPrompt: (messages, profileId) => {
+            (context.__constructCalls ||= []).push({ messages, profileId });
+            return context.__constructed ?? messages;
+        },
+    };
+    context.getContext = () => ({
+        ConnectionManagerRequestService: context.__requestService,
+        extensionSettings: context.extension_settings,
     });
     vm.runInContext(source, context);
     return { api: context.CharacterSaver, context, world: worlds.Test, worlds, calls, element, handlers };
@@ -1148,7 +1157,7 @@ test('decision model NO, non-YES or API error keeps the update entry deactivated
     for (const answer of ['NO', 'Maybe', 'error']) {
         const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
         if (answer === 'error') {
-            env.context.ConnectionManagerRequestService = { sendRequest: async () => { throw new Error('api down'); } };
+            env.context.__requestService = { sendRequest: async () => { throw new Error('api down'); } };
         } else {
             env.context.__decisionAnswer = answer;
         }
@@ -1245,6 +1254,9 @@ test('recent entries log is capped and newest first', async () => {
 test('settings render exposes decision profile options and the recent entries menu entry', async () => {
     const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
     await vm.runInContext('renderSettings()', env.context);
+    const drawer = env.element('#char-saver-settings');
+    assert.ok(drawer.innerHTML.includes('char_saver_test_decision_model'));
+    assert.ok(drawer.innerHTML.includes('char_saver_recent_entries_button'));
     const toggle = env.element('char_saver_use_decision_model');
     assert.equal(toggle.checked, true);
     const select = env.element('char_saver_decision_profile');
@@ -1387,4 +1399,91 @@ test('duplicate detection also matches legacy numbered entries', async () => {
     await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Name: Alice\nNew.');
     assert.equal(env.world.entries[1].comment, 'Update Alice #5');
     assert.equal(env.calls.save, 1);
+});
+
+// --- Decision model: event path and test hook -------------------------------
+
+test('decision model works through the real MESSAGE_RECEIVED event path', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Stem.</npc>') + '\n' + wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.handlers.message(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, false);
+    assert.equal(env.context.__decisionCalls.length, 1);
+    assert.equal(env.context.__decisionCalls[0][0], 'p1');
+    // constructPrompt is used so text-completion profiles receive a string prompt
+    assert.equal(env.context.__constructCalls.length, 1);
+    assert.equal(env.context.__constructCalls[0].profileId, 'p1');
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('text-completion style profiles receive the constructed prompt string', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    env.context.__decisionAnswer = 'YES';
+    env.context.__constructed = 'TC PROMPT STRING';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.__decisionCalls[0][1], 'TC PROMPT STRING');
+    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, false);
+});
+
+test('testDecisionModel hook sends a sample question and reports the parsed answer', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    env.context.__decisionAnswer = 'YES';
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.profileId, 'p1');
+    assert.equal(result.confirmed, true);
+    assert.equal(result.raw, 'YES');
+    const sent = env.context.__decisionCalls[0];
+    assert.equal(sent[0], 'p1');
+    const userContent = sent[1][1].content;
+    assert.match(userContent, /Test Dummy/);
+    assert.match(userContent, /sample character/);
+    assert.match(userContent, /learns a completely new skill/);
+
+    env.context.__decisionAnswer = 'NO';
+    const negative = await env.api.testDecisionModel();
+    assert.equal(negative.ok, true);
+    assert.equal(negative.confirmed, false);
+});
+
+test('testDecisionModel reports errors instead of throwing', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    env.context.__requestService = { sendRequest: async () => { throw new Error('api down'); } };
+    const failed = await env.api.testDecisionModel();
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /api down/);
+    assert.equal(failed.profileId, 'p1');
+
+    // No profile configured at all
+    const noProfile = setup({ useDecisionModel: true });
+    noProfile.context.extension_settings.connectionManager.selectedProfile = null;
+    const noProfileResult = await noProfile.api.testDecisionModel();
+    assert.equal(noProfileResult.ok, false);
+    assert.equal(noProfileResult.profileId, null);
+
+    // Service missing entirely (old SillyTavern without Connection Manager service)
+    const noService = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    noService.context.getContext = () => ({});
+    assert.equal(noService.api.getConnectionManagerRequestService(), null);
+    const noServiceResult = await noService.api.testDecisionModel();
+    assert.equal(noServiceResult.ok, false);
+    assert.match(noServiceResult.error, /not available/);
+    // update gating stays deactivated when the service is missing
+    noService.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await noService.api.processUpdates(0);
+    assert.equal(Object.values(noService.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+});
+
+test('decision answer parsing only accepts an explicit YES', async () => {
+    const env = setup();
+    assert.equal(env.api.parseDecisionAnswer('YES'), true);
+    assert.equal(env.api.parseDecisionAnswer('  yes, it is'), true);
+    assert.equal(env.api.parseDecisionAnswer('Yes.'), true);
+    assert.equal(env.api.parseDecisionAnswer('NO'), false);
+    assert.equal(env.api.parseDecisionAnswer('yesterday'), false);
+    assert.equal(env.api.parseDecisionAnswer(''), false);
+    assert.equal(env.api.parseDecisionAnswer(undefined), false);
 });

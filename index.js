@@ -93,16 +93,13 @@ import {
 
 import {
     extension_settings,
+    getContext,
 } from '../../../../scripts/extensions.js';
 
 import {
     callGenericPopup,
     POPUP_TYPE,
 } from '../../../../scripts/popup.js';
-
-import {
-    ConnectionManagerRequestService,
-} from '../../../../scripts/extensions/shared.js';
 
 console.log(`[${MODULE_NAME}] All imports successful`);
 
@@ -240,6 +237,13 @@ async function renderSettings() {
                     <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
                     <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
                 </div>
+                <div class="marginBot5">
+                    <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-vial"></i>
+                        <span>Test decision model</span>
+                    </div>
+                    <small>Sends a sample relevance question to the configured connection profile and shows the raw answer plus the parsed YES/NO.</small>
+                </div>
             </div>
 
             <hr class="sysHR">
@@ -284,6 +288,7 @@ async function renderSettings() {
     const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
     const decisionProfileInput = document.getElementById('char_saver_decision_profile');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
+    const testDecisionButton = document.getElementById('char_saver_test_decision_model');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
 
     if (lorebookScopeInput) {
@@ -385,6 +390,12 @@ async function renderSettings() {
             const value = Number(decisionMaxTokensInput.value);
             settings.decisionMaxTokens = Number.isSafeInteger(value) && value > 0 ? value : 512;
             saveSettings();
+        });
+    }
+
+    if (testDecisionButton) {
+        testDecisionButton.addEventListener('click', () => {
+            testDecisionModel();
         });
     }
 
@@ -960,6 +971,80 @@ function getDecisionProfileId() {
 }
 
 /**
+ * Resolves the host's ConnectionManagerRequestService lazily. The service is
+ * reached through the extension context so the extension also loads on
+ * SillyTavern versions where the named export of shared.js differs; a missing
+ * service yields a clear error instead of a module-load failure.
+ */
+function getConnectionManagerRequestService() {
+    try {
+        const service = typeof getContext === 'function'
+            ? getContext()?.ConnectionManagerRequestService
+            : null;
+        if (service) return service;
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] Could not resolve ConnectionManagerRequestService from context:`, error);
+    }
+    if (typeof SillyTavern !== 'undefined' && typeof SillyTavern.getContext === 'function') {
+        return SillyTavern.getContext()?.ConnectionManagerRequestService ?? null;
+    }
+    return null;
+}
+
+/**
+ * Builds the decision question messages (system + user) for a character.
+ */
+function buildDecisionMessages(characterName, existingStem, updateContent) {
+    const userPrompt = [
+        `Character: ${characterName}`,
+        '',
+        'Existing character (stem):',
+        existingStem || '(none)',
+        '',
+        'Proposed update:',
+        updateContent,
+        '',
+        'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character? Answer only with YES or NO.',
+    ].join('\n');
+    return [
+        { role: 'system', content: DECISION_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+    ];
+}
+
+/**
+ * Only an explicit YES confirms; anything else counts as "not confirmed".
+ */
+function parseDecisionAnswer(content) {
+    return /^\s*yes\b/i.test(String(content ?? ''));
+}
+
+/**
+ * Sends one decision request through the given profile and returns the raw
+ * answer plus the parsed decision. Shared by the update gating and the
+ * manual test hook.
+ */
+async function sendDecisionRequest(service, profileId, characterName, existingStem, updateContent) {
+    const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
+        ? settings.decisionMaxTokens : 512;
+    const messages = buildDecisionMessages(characterName, existingStem, updateContent);
+    // constructPrompt converts the messages to a plain string for text
+    // completion APIs and returns them unchanged for chat completion APIs.
+    const prompt = typeof service.constructPrompt === 'function'
+        ? service.constructPrompt(messages, profileId)
+        : messages;
+    const response = await service.sendRequest(
+        profileId,
+        prompt,
+        maxTokens,
+        { stream: false, extractData: true, includePreset: true, includeInstruct: false },
+    );
+    const raw = response && typeof response === 'object' && 'content' in response
+        ? String(response.content ?? '') : String(response ?? '');
+    return { profileId, raw, confirmed: parseDecisionAnswer(raw) };
+}
+
+/**
  * Asks the decision LLM whether the update is a relevant extension of the
  * existing character stem. Only an explicit YES confirms; errors and missing
  * profiles count as "not confirmed".
@@ -973,36 +1058,18 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
         }
         return false;
     }
-
-    const userPrompt = [
-        `Character: ${characterName}`,
-        '',
-        'Existing character (stem):',
-        existingStem || '(none)',
-        '',
-        'Proposed update:',
-        updateContent,
-        '',
-        'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character? Answer only with YES or NO.',
-    ].join('\n');
-
-    const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
-        ? settings.decisionMaxTokens : 512;
+    const service = getConnectionManagerRequestService();
+    if (!service) {
+        console.error(`[${MODULE_NAME}] ConnectionManagerRequestService is not available (Connection Manager missing or unsupported SillyTavern version)`);
+        if (typeof toastr !== 'undefined') {
+            toastr.error('The decision model is unavailable: Connection Manager request service not found. The update entry stays deactivated.', MODULE_NAME);
+        }
+        return false;
+    }
 
     try {
-        const response = await ConnectionManagerRequestService.sendRequest(
-            profileId,
-            [
-                { role: 'system', content: DECISION_SYSTEM_PROMPT },
-                { role: 'user', content: userPrompt },
-            ],
-            maxTokens,
-            { stream: false, extractData: true, includePreset: true, includeInstruct: false },
-        );
-        const content = response && typeof response === 'object' && 'content' in response
-            ? String(response.content ?? '') : String(response ?? '');
-        const confirmed = /^\s*yes\b/i.test(content);
-        console.log(`[${MODULE_NAME}] Decision model '${profileId}' for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${content.slice(0, 120)})`);
+        const { raw, confirmed } = await sendDecisionRequest(service, profileId, characterName, existingStem, updateContent);
+        console.log(`[${MODULE_NAME}] Decision model '${profileId}' for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${raw.slice(0, 120)})`);
         return confirmed;
     } catch (error) {
         console.error(`[${MODULE_NAME}] Decision model request failed:`, error);
@@ -1010,6 +1077,49 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
             toastr.warning('The decision model request failed. The update entry stays deactivated.', MODULE_NAME);
         }
         return false;
+    }
+}
+
+/**
+ * Manual test hook for the decision model: sends a sample relevance question
+ * to the configured connection profile and shows the raw answer plus the
+ * parsed decision. Returns a result object for tests.
+ */
+async function testDecisionModel() {
+    const profileId = getDecisionProfileId();
+    const service = getConnectionManagerRequestService();
+    if (!profileId || !service) {
+        const error = !profileId
+            ? 'No connection profile selected (choose one above or in the Connection Manager).'
+            : 'Connection Manager request service not available.';
+        console.warn(`[${MODULE_NAME}] Decision model test failed: ${error}`);
+        if (typeof toastr !== 'undefined') toastr.error(error, MODULE_NAME);
+        return { ok: false, error, profileId: profileId || null };
+    }
+
+    const sampleStem = 'Name: Test Dummy\nRole: test subject\nDescription: A sample character used only to test the decision model.';
+    const sampleUpdate = '<npc_update name="Test Dummy">Test Dummy learns a completely new skill.</npc_update>';
+
+    try {
+        const result = await sendDecisionRequest(service, profileId, 'Test Dummy', sampleStem, sampleUpdate);
+        console.log(`[${MODULE_NAME}] Decision model test on '${profileId}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
+        if (typeof toastr !== 'undefined') {
+            toastr.info(`Decision model '${profileId}' answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
+        }
+        await callGenericPopup(
+            `<h3>Decision model test</h3>`
+            + `<p><b>Profile:</b> ${escapeHtml(String(profileId))}</p>`
+            + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}</p>`
+            + `<p><b>Raw response:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(result.raw)}</pre>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return { ok: true, profileId, raw: result.raw, confirmed: result.confirmed };
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] Decision model test request failed:`, error);
+        if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${error.message || error}`, MODULE_NAME);
+        return { ok: false, error: String(error?.message || error), profileId };
     }
 }
 
@@ -1768,7 +1878,12 @@ if (typeof globalThis !== 'undefined') {
         isUpdateCommentForCharacter,
         findCharacterStem,
         getDecisionProfileId,
+        getConnectionManagerRequestService,
+        buildDecisionMessages,
+        parseDecisionAnswer,
+        sendDecisionRequest,
         askDecisionModel,
+        testDecisionModel,
         recordRecentEntry,
         deleteRecentEntry,
         setRecentEntryDisabled,

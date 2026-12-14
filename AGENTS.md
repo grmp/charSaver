@@ -45,11 +45,14 @@ aus der angezeigten Nachricht.
 - **Duplikatprüfung vor dem Speichern:** `isDuplicateContent` / `isDuplicateUpdate`
   vergleichen whitespace-normalisierte Inhalte; wortgleiche Einträge werden nicht erneut
   gespeichert, ihr Block gilt aber als verarbeitet (Inhalt ist ja bereits persistiert).
-- **Decision Model:** Über `ConnectionManagerRequestService.sendRequest(profileId, ...)`
-  (`scripts/extensions/shared.js`) wird ein Connection Profile als LLM gefragt, ob ein
-  Update eine relevante Erweiterung des Charakterstamms ist. Update-Einträge werden bei
+- **Decision Model:** Der `ConnectionManagerRequestService` wird lazy über
+  `getContext().ConnectionManagerRequestService` aufgelöst (kein statischer Import aus
+  `shared.js`, damit das Laden der Extension auf älteren ST-Versionen nicht bricht);
+  `sendRequest(profileId, constructPrompt(messages, profileId), maxTokens, {stream:false, extractData:true, includePreset:true, includeInstruct:false})`.
+  Profile unter `extension_settings.connectionManager.profiles`. Update-Einträge werden bei
   aktivem Decision Model mit `disable: true` gespeichert und nur bei YES aktiviert
-  (Feld `disable` ist der Kill-Switch in `world-info.js`).
+  (Feld `disable` ist der Kill-Switch in `world-info.js`). Testmöglichkeit: Button
+  „Test decision model" in den Settings bzw. `CharacterSaver.testDecisionModel()`.
 - **Recent Entries:** Jeder erfolgreiche Save wird in `settings.recentEntries`
   (max. 50, neuste zuerst) protokolliert. Der Menüeintrag "Show recent entries" in den
   Extension-Settings listet sie und erlaubt Deaktivieren (`setRecentEntryDisabled`) bzw.

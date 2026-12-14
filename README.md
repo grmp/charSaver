@@ -210,6 +210,7 @@ The extension settings can be found in **Extensions → Character Saver**:
 - **Use a decision model for updates**: When enabled, every update entry is first saved deactivated (`disable`). The extension then asks the selected connection profile's LLM whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on a YES answer is the entry activated. Errors or a missing profile leave the entry deactivated. (default: off)
 - **Connection Profile**: The connection profile whose LLM acts as the decision model. "(currently selected profile)" uses the active profile of SillyTavern's Connection Manager (default)
 - **Decision Max Tokens**: Maximum tokens for the decision request (default: 512)
+- **Test decision model**: Sends a sample relevance question ("is this update a relevant extension of the character?") to the configured connection profile and shows the raw LLM answer plus the parsed YES/NO — a quick way to verify the profile, API and prompt work before relying on the gating
 - **Show recent entries**: Lists the last captured entries (newest first, up to 50). Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook
 
 ## Troubleshooting
