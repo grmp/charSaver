@@ -971,6 +971,31 @@ function getDecisionProfileId() {
 }
 
 /**
+ * The full profile object of the decision profile, when available.
+ */
+function getDecisionProfile() {
+    const profileId = getDecisionProfileId();
+    if (!profileId) return null;
+    const profiles = extension_settings?.connectionManager?.profiles || [];
+    return profiles.find(profile => profile.id === profileId) || null;
+}
+
+/**
+ * Flattens an error and its `cause` chain into one readable message, e.g.
+ * "API request failed: Not Found" (the host wraps request errors with a cause).
+ */
+function formatDecisionError(error) {
+    const parts = [];
+    let current = error;
+    while (current && parts.length < 6) {
+        const message = String(current?.message || current);
+        if (message && !parts.includes(message)) parts.push(message);
+        current = current?.cause;
+    }
+    return parts.join(': ') || 'Unknown error';
+}
+
+/**
  * Resolves the host's ConnectionManagerRequestService lazily. The service is
  * reached through the extension context so the extension also loads on
  * SillyTavern versions where the named export of shared.js differs; a missing
@@ -1072,13 +1097,20 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
         console.log(`[${MODULE_NAME}] Decision model '${profileId}' for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${raw.slice(0, 120)})`);
         return confirmed;
     } catch (error) {
-        console.error(`[${MODULE_NAME}] Decision model request failed:`, error);
+        const message = formatDecisionError(error);
+        console.error(`[${MODULE_NAME}] Decision model request failed: ${message}`, error);
         if (typeof toastr !== 'undefined') {
-            toastr.warning('The decision model request failed. The update entry stays deactivated.', MODULE_NAME);
+            toastr.warning(`The decision model request failed (${message}). The update entry stays deactivated.`, MODULE_NAME);
         }
         return false;
     }
 }
+
+// Shown when a decision request fails, to make profile misconfiguration
+// (wrong base URL, model id, API key) obvious from the test button.
+const DECISION_ERROR_HINT = 'Check the profile\'s API, Base URL, API key and Model ID. '
+    + 'For OpenAI-compatible endpoints the "/chat/completions" suffix is appended automatically '
+    + '(e.g. use https://openrouter.ai/api/v1, not a URL that already contains extra path segments).';
 
 /**
  * Manual test hook for the decision model: sends a sample relevance question
@@ -1088,38 +1120,61 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
 async function testDecisionModel() {
     const profileId = getDecisionProfileId();
     const service = getConnectionManagerRequestService();
+    const profile = getDecisionProfile();
+    const profileInfo = {
+        profileId: profileId || null,
+        profileName: profile?.name || null,
+        model: profile?.model || null,
+        api: profile?.api || null,
+        apiUrl: profile?.['api-url'] || null,
+    };
     if (!profileId || !service) {
         const error = !profileId
             ? 'No connection profile selected (choose one above or in the Connection Manager).'
             : 'Connection Manager request service not available.';
         console.warn(`[${MODULE_NAME}] Decision model test failed: ${error}`);
         if (typeof toastr !== 'undefined') toastr.error(error, MODULE_NAME);
-        return { ok: false, error, profileId: profileId || null };
+        return { ok: false, error, ...profileInfo };
     }
 
     const sampleStem = 'Name: Test Dummy\nRole: test subject\nDescription: A sample character used only to test the decision model.';
     const sampleUpdate = '<npc_update name="Test Dummy">Test Dummy learns a completely new skill.</npc_update>';
 
+    const profileLine = `<p><b>Profile:</b> ${escapeHtml(profile?.name || String(profileId))} (${escapeHtml(String(profileId))})`
+        + `${profile?.model ? ` — <b>Model:</b> ${escapeHtml(String(profile.model))}` : ''}`
+        + `${profile?.api ? ` — <b>API:</b> ${escapeHtml(String(profile.api))}` : ''}`
+        + `${profile?.['api-url'] ? ` — <b>Base URL:</b> ${escapeHtml(String(profile['api-url']))}` : ''}</p>`;
+
     try {
         const result = await sendDecisionRequest(service, profileId, 'Test Dummy', sampleStem, sampleUpdate);
         console.log(`[${MODULE_NAME}] Decision model test on '${profileId}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
         if (typeof toastr !== 'undefined') {
-            toastr.info(`Decision model '${profileId}' answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
+            toastr.info(`Decision model '${profile?.name || profileId}' answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
         }
         await callGenericPopup(
             `<h3>Decision model test</h3>`
-            + `<p><b>Profile:</b> ${escapeHtml(String(profileId))}</p>`
+            + profileLine
             + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}</p>`
             + `<p><b>Raw response:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(result.raw)}</pre>`,
             POPUP_TYPE.TEXT,
             '',
             { wide: true, large: true, okButton: 'Close' }
         );
-        return { ok: true, profileId, raw: result.raw, confirmed: result.confirmed };
+        return { ok: true, ...profileInfo, raw: result.raw, confirmed: result.confirmed };
     } catch (error) {
-        console.error(`[${MODULE_NAME}] Decision model test request failed:`, error);
-        if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${error.message || error}`, MODULE_NAME);
-        return { ok: false, error: String(error?.message || error), profileId };
+        const message = formatDecisionError(error);
+        console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
+        if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${message}`, MODULE_NAME);
+        await callGenericPopup(
+            `<h3>Decision model test failed</h3>`
+            + profileLine
+            + `<p><b>Error:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(message)}</pre>`
+            + `<p><small>${escapeHtml(DECISION_ERROR_HINT)}</small></p>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return { ok: false, error: message, hint: DECISION_ERROR_HINT, ...profileInfo };
     }
 }
 
@@ -1878,6 +1933,8 @@ if (typeof globalThis !== 'undefined') {
         isUpdateCommentForCharacter,
         findCharacterStem,
         getDecisionProfileId,
+        getDecisionProfile,
+        formatDecisionError,
         getConnectionManagerRequestService,
         buildDecisionMessages,
         parseDecisionAnswer,

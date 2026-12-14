@@ -28,7 +28,10 @@ function setup(customSettings = {}, initialWorlds = {}) {
         console: { log() {}, warn() {}, debug() {}, error() {} },
         extension_settings: {
             characterSaver: customSettings,
-            connectionManager: { profiles: [{ id: 'p1', name: 'Decision' }], selectedProfile: 'p1' },
+            connectionManager: {
+                profiles: [{ id: 'p1', name: 'JEV', api: 'custom', model: 'jev-latest', 'api-url': 'https://openrouter.ai/api/v1' }],
+                selectedProfile: 'p1',
+            },
         },
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
         callGenericPopup: async () => true,
@@ -1261,7 +1264,7 @@ test('settings render exposes decision profile options and the recent entries me
     assert.equal(toggle.checked, true);
     const select = env.element('char_saver_decision_profile');
     assert.ok(select.innerHTML.includes('(currently selected profile)'));
-    assert.ok(select.innerHTML.includes('<option value="p1">Decision</option>'));
+    assert.ok(select.innerHTML.includes('<option value="p1">JEV</option>'));
     assert.equal(select.value, 'p1');
     assert.equal(env.element('char_saver_decision_max_tokens').value, 512);
 
@@ -1486,4 +1489,40 @@ test('decision answer parsing only accepts an explicit YES', async () => {
     assert.equal(env.api.parseDecisionAnswer('yesterday'), false);
     assert.equal(env.api.parseDecisionAnswer(''), false);
     assert.equal(env.api.parseDecisionAnswer(undefined), false);
+});
+
+test('formatDecisionError flattens the host error cause chain (e.g. 404 Not Found)', () => {
+    const env = setup();
+    const wrapped = new Error('API request failed', { cause: new Error('Not Found') });
+    assert.equal(env.api.formatDecisionError(wrapped), 'API request failed: Not Found');
+    assert.equal(env.api.formatDecisionError(new Error('plain')), 'plain');
+    assert.equal(env.api.formatDecisionError('string error'), 'string error');
+    assert.equal(env.api.formatDecisionError(null), 'Unknown error');
+});
+
+test('testDecisionModel reports profile details and the chained cause on API errors', async () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    // Mimic the host: shared.js wraps request errors as Error('API request failed', { cause })
+    env.context.__requestService = {
+        sendRequest: async () => { throw new Error('API request failed', { cause: new Error('Not Found') }); },
+    };
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'API request failed: Not Found');
+    assert.match(result.hint, /chat\/completions/);
+    assert.equal(result.profileId, 'p1');
+    assert.equal(result.profileName, 'JEV');
+    assert.equal(result.model, 'jev-latest');
+    assert.equal(result.apiUrl, 'https://openrouter.ai/api/v1');
+
+    // Success case also carries the profile details
+    env.context.__requestService = {
+        sendRequest: async () => ({ content: 'YES' }),
+        constructPrompt: messages => messages,
+    };
+    const ok = await env.api.testDecisionModel();
+    assert.equal(ok.ok, true);
+    assert.equal(ok.confirmed, true);
+    assert.equal(ok.profileName, 'JEV');
+    assert.equal(ok.apiUrl, 'https://openrouter.ai/api/v1');
 });
