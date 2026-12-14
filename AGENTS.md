@@ -59,10 +59,15 @@ aus der angezeigten Nachricht.
   Bestätigung aktiviert (Feld `disable` ist der Kill-Switch in `world-info.js`); der Stem wird vor
   dem Schreiben des Updates erfasst. Testmöglichkeit: Button „Test decision model" bzw.
   `CharacterSaver.testDecisionModel()`.
-- **Recent Entries:** Jeder erfolgreiche Save wird in `settings.recentEntries`
-  (max. 50, neuste zuerst) protokolliert. Der Menüeintrag "Show recent entries" in den
-  Extension-Settings listet sie und erlaubt Deaktivieren (`setRecentEntryDisabled`) bzw.
-  Löschen (`deleteRecentEntry` via `deleteWorldInfoEntry`) direkt im Lorebook.
+- **Recent Entries / History:** Jeder erfolgreiche Save wird in `settings.recentEntries`
+  (max. 50, neuste zuerst) protokolliert. Der Menüeintrag öffnet die History in einem
+  **eigenen Fenster** (`window.open` + `document.write`, Fallback: großes In-App-Popup bei
+  Popup-Blocker); dort kann pro Eintrag deaktiviert (`setRecentEntryDisabled`) bzw. gelöscht
+  (`deleteRecentEntry` via `deleteWorldInfoEntry`) werden.
+- **Decision-Log:** Jede Decision-Anfrage wird in `settings.decisionLog` (max. 50, neuste
+  zuerst) mitgeschrieben: Timestamp, kind (`update`/`test`), Charakter, gesendeter Stem + Update,
+  Modus/Endpoint, Roh-Antwort, noul, confirmed, error. Fenster via "Open decision log" (mit
+  Clear-Button); `recordDecisionLog` in `askDecisionModel`/`testDecisionModel`.
 - **Konfiguration pro Chat oder pro Charakterkarte:** Lorebook-Auswahl via
   `chat_metadata.characterSaverWorld` (Scope `chat`) oder
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<datei>`

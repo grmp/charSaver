@@ -34,7 +34,14 @@ function setup(customSettings = {}, initialWorlds = {}) {
             },
         },
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
-        callGenericPopup: async () => true,
+        callGenericPopup: async (...args) => { (context.__popupCalls ||= []).push(args); return true; },
+        window: {
+            open: (...args) => {
+                (context.__windowOpens ||= []).push(args);
+                if (context.__windowBlocked) return null;
+                return context.__fakeWindow;
+            },
+        },
         fetch: async (url, options) => {
             (context.__fetchCalls ||= []).push({ url, options });
             const responder = context.__fetchResponder;
@@ -89,6 +96,16 @@ function setup(customSettings = {}, initialWorlds = {}) {
         saveChatConditional: async () => { calls.chat++; },
         updateWorldInfoList() {},
     });
+    // Fake standalone window: captures written documents, no real buttons.
+    const fakeDoc = {
+        written: '',
+        open() {},
+        write(html) { this.written = String(html); },
+        close() {},
+        querySelectorAll: () => [],
+        getElementById: () => null,
+    };
+    context.__fakeWindow = { document: fakeDoc, focus() {} };
     vm.runInContext(source, context);
     return { api: context.CharacterSaver, context, world: worlds.Test, worlds, calls, element, handlers };
 }
@@ -1283,15 +1300,29 @@ test('settings render exposes the decision connection fields and the recent entr
     toggle.listeners.change();
     assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
 
+    assert.ok(drawer.innerHTML.includes('char_saver_decision_log_button'));
+
     env.context.chat.push({ mes: wrap('<npc name="Alice">Text</npc>') });
     await env.api.processMessage(0);
     const button = env.element('char_saver_recent_entries_button');
     button.listeners.click();
-    const list = env.element('char_saver_recent_entries');
-    assert.ok(list.innerHTML.includes('Character'));
-    assert.ok(list.innerHTML.includes('Alice'));
+    assert.equal(env.context.__windowOpens.length, 1);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverRecentEntries');
+    const written = env.context.__fakeWindow.document.written;
+    assert.ok(written.includes('History'));
+    assert.ok(written.includes('Alice'));
+
+    // decision log button opens its own window
+    const logButton = env.element('char_saver_decision_log_button');
+    logButton.listeners.click();
+    assert.equal(env.context.__windowOpens[1][1], 'charSaverDecisionLog');
+    assert.ok(env.context.__fakeWindow.document.written.includes('Decision Log'));
+
+    // popup-blocked fallback shows the history in an in-app popup instead
+    env.context.__windowBlocked = true;
     button.listeners.click();
-    assert.equal(env.element('char_saver_recent_entries').innerHTML, '');
+    assert.equal(env.context.__windowOpens.length, 3);
+    assert.ok(env.context.__popupCalls.at(-1)[0].includes('Alice'));
 });
 
 test('duplicate MESSAGE_RECEIVED events for one message save each block only once', async () => {
@@ -1625,4 +1656,97 @@ test('old decisionProfileId setting migrates base URL and model from the connect
     assert.equal(conn.baseUrl, 'https://openrouter.ai/api/v1');
     assert.equal(conn.model, 'jev-latest');
     assert.equal('decisionProfileId' in env.context.extension_settings.characterSaver, false);
+});
+
+// --- History window + decision log -------------------------------------------
+
+test('history opens in a new window and contains the captured entries', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Desc.</npc>') + '\n' + wrap('<npc_update name="Alice">Grows.</npc_update>', true) });
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    const win = env.api.openRecentEntriesWindow();
+    assert.ok(win);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverRecentEntries');
+    const html = env.context.__fakeWindow.document.written;
+    assert.ok(html.includes('Character Saver'));
+    assert.ok(html.includes('History'));
+    assert.ok(html.includes('Alice'));
+    assert.ok(html.includes('Update for Alice'));
+    assert.ok(html.includes('char-saver-recent-delete'));
+    assert.ok(html.includes('char-saver-recent-toggle'));
+    const doc = env.api.buildRecentEntriesDocument(env.api.getRecentEntries());
+    assert.ok(doc.startsWith('<!DOCTYPE html>'));
+});
+
+test('decision log records requests with sent data, raw answer and outcome', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__decisionAnswer = 'NO';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true) });
+    await env.api.processUpdates(1);
+    env.context.__fetchResponder = async () => { throw new Error('api down'); };
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Breaks.</npc_update>', true) });
+    await env.api.processUpdates(2);
+
+    const log = () => env.context.extension_settings.characterSaver.decisionLog;
+    assert.equal(log().length, 3);
+    // newest first: error, NO, YES
+    assert.equal(log()[0].confirmed, false);
+    assert.match(log()[0].error, /api down/);
+    assert.equal(log()[1].confirmed, false);
+    assert.equal(log()[1].raw, 'NO');
+    assert.equal(log()[2].confirmed, true);
+    assert.equal(log()[2].raw, 'YES');
+    assert.equal(log()[2].kind, 'update');
+    assert.equal(log()[2].mode, 'chat');
+    assert.equal(log()[2].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.match(log()[2].update, /Learns to fly/);
+    assert.match(log()[2].stem, /Alice stem\./);
+    assert.equal(typeof log()[2].timestamp, 'number');
+
+    // the test hook is logged as kind 'test'
+    env.context.__fetchResponder = null;
+    env.context.__decisionAnswer = 'YES';
+    await env.api.testDecisionModel();
+    assert.equal(log().length, 4);
+    assert.equal(log()[0].kind, 'test');
+    assert.equal(log()[0].characterName, 'Test Dummy');
+    assert.equal(log()[0].confirmed, true);
+
+    // the log is capped and can be cleared
+    const env2 = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    for (let i = 0; i < 60; i++) await env2.api.testDecisionModel();
+    assert.equal(env2.context.extension_settings.characterSaver.decisionLog.length, 50);
+    env2.api.clearDecisionLog();
+    assert.equal(env2.context.extension_settings.characterSaver.decisionLog.length, 0);
+});
+
+test('decision log window renders entries with raw answer and sent data', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' } });
+    env.context.__noul = 0.9;
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const win = env.api.openDecisionLogWindow();
+    assert.ok(win);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverDecisionLog');
+    const html = env.context.__fakeWindow.document.written;
+    assert.ok(html.includes('Decision Log'));
+    assert.ok(html.includes('CONFIRMED'));
+    assert.ok(html.includes('noul 0.9'));
+    assert.ok(html.includes('systemone'));
+    assert.ok(html.includes('Flies.'));
+    assert.ok(html.includes('Sent stem'));
+    assert.ok(html.includes('Raw answer'));
+    assert.ok(html.includes('char-saver-clear-decision-log'));
+
+    // popup fallback when the window is blocked
+    env.context.__windowBlocked = true;
+    const blocked = env.api.openDecisionLogWindow();
+    assert.equal(blocked, null);
+    assert.ok(env.context.__popupCalls.at(-1)[0].includes('Decision Log'));
 });

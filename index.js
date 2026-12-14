@@ -43,6 +43,9 @@ const defaultSettings = {
 
     // Log of the most recently captured entries (shown via the menu entry)
     recentEntries: [],
+
+    // Log of decision-model requests and answers (shown via the decision log window)
+    decisionLog: [],
 };
 
 // Current settings (will be loaded from extension_settings)
@@ -294,18 +297,24 @@ async function renderSettings() {
                     </div>
                     <small>Sends a sample relevance question through the decision connection above and shows the raw answer plus the parsed YES/NO (or noul).</small>
                 </div>
+                <div class="marginBot5">
+                    <div id="char_saver_decision_log_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-list-ul"></i>
+                        <span>Open decision log in a new window</span>
+                    </div>
+                    <small>Opens the decision log in a new window: every decision request with the sent stem/update, the raw answer, noul value and the resulting activation decision.</small>
+                </div>
             </div>
 
             <hr class="sysHR">
 
             <div class="marginBot5">
-                <label>Recent Entries</label>
+                <label>History (Recent Entries)</label>
                 <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
                     <i class="fa-solid fa-clock-rotate-left"></i>
-                    <span>Show recent entries</span>
+                    <span>Open history in a new window</span>
                 </div>
-                <small>Shows the last captured character and update entries. Entries can be deactivated or deleted directly in the lorebook from this list.</small>
-                <div id="char_saver_recent_entries" class="marginTop5"></div>
+                <small>Opens the last captured character and update entries in a new window. Entries can be deactivated or deleted directly in the lorebook from there.</small>
             </div>
 
             <hr class="sysHR">
@@ -343,6 +352,7 @@ async function renderSettings() {
     const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
     const testDecisionButton = document.getElementById('char_saver_test_decision_model');
+    const decisionLogButton = document.getElementById('char_saver_decision_log_button');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
 
     if (lorebookScopeInput) {
@@ -486,14 +496,17 @@ async function renderSettings() {
         });
     }
 
-    if (recentEntriesButton) {
-        recentEntriesButton.addEventListener('click', () => {
-            recentEntriesVisible = !recentEntriesVisible;
-            renderRecentEntries();
+    if (decisionLogButton) {
+        decisionLogButton.addEventListener('click', () => {
+            openDecisionLogWindow();
         });
     }
 
-    renderRecentEntries();
+    if (recentEntriesButton) {
+        recentEntriesButton.addEventListener('click', () => {
+            openRecentEntriesWindow();
+        });
+    }
 
     console.log(`[${MODULE_NAME}] Settings UI rendered`);
 }
@@ -978,9 +991,6 @@ const DECISION_SYSTEM_PROMPT = 'You are a strict decision model for a lorebook (
     + 'Decide whether a proposed update is a relevant extension of the existing character. '
     + 'Answer only with YES or NO.';
 
-// Whether the recent-entries list is currently shown in the settings menu.
-let recentEntriesVisible = false;
-
 /**
  * Normalizes text for word-identical comparison: whitespace runs collapse to
  * single spaces and the ends are trimmed, so formatting-only differences do not
@@ -1239,24 +1249,35 @@ async function sendDecisionRequest(characterName, existingStem, updateContent) {
  * errors and missing configuration count as "not confirmed".
  */
 async function askDecisionModel(characterName, existingStem, updateContent) {
+    const logEntry = {
+        timestamp: Date.now(),
+        kind: 'update',
+        characterName,
+        stem: existingStem,
+        update: updateContent,
+    };
     if (!getDecisionConnection().baseUrl) {
         console.warn(`[${MODULE_NAME}] Decision model enabled but no base URL is configured`);
         if (typeof toastr !== 'undefined') {
             toastr.warning('Decision model is enabled but no connection is configured (set Base URL, Model, API key). The update entry stays deactivated.', MODULE_NAME);
         }
+        recordDecisionLog({ ...logEntry, mode: null, url: null, raw: '', confirmed: false, error: 'No decision connection configured (base URL missing)' });
         return false;
     }
 
     try {
-        const { mode, raw, confirmed } = await sendDecisionRequest(characterName, existingStem, updateContent);
-        console.log(`[${MODULE_NAME}] Decision model (${mode}) for '${characterName}': ${confirmed ? 'YES' : 'NO'} (raw: ${raw.slice(0, 120)})`);
-        return confirmed;
+        const result = await sendDecisionRequest(characterName, existingStem, updateContent);
+        console.log(`[${MODULE_NAME}] Decision model (${result.mode}) for '${characterName}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 120)})`);
+        recordDecisionLog({ ...logEntry, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed });
+        return result.confirmed;
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model request failed: ${message}`, error);
         if (typeof toastr !== 'undefined') {
             toastr.warning(`The decision model request failed (${message}). The update entry stays deactivated.`, MODULE_NAME);
         }
+        const endpoint = resolveDecisionEndpoint();
+        recordDecisionLog({ ...logEntry, mode: endpoint.mode, url: endpoint.url, raw: '', confirmed: false, error: message });
         return false;
     }
 }
@@ -1300,6 +1321,18 @@ async function testDecisionModel() {
     try {
         const result = await sendDecisionRequest('Test Dummy', sampleStem, sampleUpdate);
         console.log(`[${MODULE_NAME}] Decision model test (${result.mode} ${result.url}): ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
+        recordDecisionLog({
+            timestamp: Date.now(),
+            kind: 'test',
+            characterName: 'Test Dummy',
+            stem: sampleStem,
+            update: sampleUpdate,
+            mode: result.mode,
+            url: result.url,
+            raw: result.raw,
+            noul: result.noul ?? null,
+            confirmed: result.confirmed,
+        });
         if (typeof toastr !== 'undefined') {
             toastr.info(`Decision model answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
         }
@@ -1317,6 +1350,18 @@ async function testDecisionModel() {
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
+        recordDecisionLog({
+            timestamp: Date.now(),
+            kind: 'test',
+            characterName: 'Test Dummy',
+            stem: sampleStem,
+            update: sampleUpdate,
+            mode: endpoint.mode,
+            url: endpoint.url,
+            raw: '',
+            confirmed: false,
+            error: message,
+        });
         if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${message}`, MODULE_NAME);
         await callGenericPopup(
             `<h3>Decision model test failed</h3>`
@@ -1411,40 +1456,104 @@ async function deleteRecentEntry(worldName, uid) {
 
 
 /**
- * Renders the recent-entries list into the settings menu, with per-entry
- * deactivate/activate and delete buttons.
+ * The captured recent entries (newest first).
  */
-function renderRecentEntries() {
-    const container = document.getElementById('char_saver_recent_entries');
-    if (!container) return;
-    if (!recentEntriesVisible) {
-        container.innerHTML = '';
-        return;
-    }
-    const entries = Array.isArray(settings.recentEntries) ? settings.recentEntries : [];
-    if (entries.length === 0) {
-        container.innerHTML = '<small>No entries captured yet.</small>';
-        return;
-    }
-    container.innerHTML = entries.map((entry, index) => `
-<div class="char-saver-recent-entry marginBot5" data-index="${index}">
+function getRecentEntries() {
+    return Array.isArray(settings.recentEntries) ? settings.recentEntries : [];
+}
+
+/**
+ * Shared styles for the standalone windows (they have no SillyTavern CSS).
+ */
+const WINDOW_CSS = `
+body { font-family: sans-serif; background: #1e1f24; color: #dcddde; margin: 0; padding: 16px; }
+h1 { font-size: 18px; margin: 0 0 12px; }
+h2 { font-size: 15px; margin: 0 0 8px; }
+.entry { background: #2b2d33; border: 1px solid #3c3f47; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }
+.entry .meta { color: #9fa3ad; font-size: 12px; margin-top: 4px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: bold; }
+.badge.character { background: #2d4a2d; color: #9fe8a9; }
+.badge.update { background: #2d3a4a; color: #9ec8f0; }
+.badge.yes { background: #2d4a2d; color: #9fe8a9; }
+.badge.no { background: #4a2d2d; color: #f09e9e; }
+.badge.deactivated { background: #4a2d2d; color: #f09e9e; }
+pre { white-space: pre-wrap; word-break: break-word; background: #232428; padding: 8px; border-radius: 4px; max-height: 220px; overflow: auto; font-size: 12px; }
+details { margin-top: 6px; font-size: 12px; color: #9fa3ad; }
+button { background: #4e5058; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; margin-right: 6px; cursor: pointer; font-size: 12px; }
+button:hover { background: #5d606a; }
+button.danger { background: #7a3030; }
+.empty { color: #9fa3ad; }
+.toolbar { margin-bottom: 12px; }
+`;
+
+function formatLogTime(timestamp) {
+    const date = new Date(Number(timestamp) || Date.now());
+    return date.toLocaleString();
+}
+
+/**
+ * Rows for the recent-entries (history) list.
+ */
+function renderRecentEntriesRows(entries) {
+    if (!entries.length) return '<p class="empty">No entries captured yet.</p>';
+    return entries.map((entry, index) => `
+<div class="entry" data-index="${index}">
     <div>
-        <b>${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</b>
-        ${escapeHtml(entry.characterName || '')} — ${escapeHtml(entry.comment || '')}
-        ${entry.disabled ? '<em>(deactivated)</em>' : ''}
+        <span class="badge ${entry.kind === 'update' ? 'update' : 'character'}">${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</span>
+        <b>${escapeHtml(entry.characterName || '')}</b> — ${escapeHtml(entry.comment || '')}
+        ${entry.disabled ? '<span class="badge deactivated">deactivated</span>' : ''}
     </div>
-    <small>${escapeHtml(entry.preview || '')}</small>
-    <div>
-        <button class="menu_button char-saver-recent-toggle" data-index="${index}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
-        <button class="menu_button char-saver-recent-delete" data-index="${index}">Delete</button>
+    <div class="meta">${escapeHtml(entry.worldName || '')} · uid ${escapeHtml(String(entry.uid))} · ${escapeHtml(formatLogTime(entry.timestamp))}</div>
+    <div class="meta">${escapeHtml(entry.preview || '')}</div>
+    <div style="margin-top:6px">
+        <button class="char-saver-recent-toggle" data-index="${index}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
+        <button class="danger char-saver-recent-delete" data-index="${index}">Delete</button>
     </div>
 </div>`).join('');
+}
 
-    const buttons = typeof container.querySelectorAll === 'function'
-        ? container.querySelectorAll('button[data-index]') : [];
+/**
+ * Full standalone document for the history window.
+ */
+function buildRecentEntriesDocument(entries) {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – History</title><style>${WINDOW_CSS}</style></head>`
+        + `<body><h1>Character Saver – History</h1>`
+        + `<div class="toolbar"><small>Last captured character and update entries (newest first). Deactivate/activate or delete them directly in the lorebook.</small></div>`
+        + `<div id="char-saver-recent-list">${renderRecentEntriesRows(entries)}</div>`
+        + `</body></html>`;
+}
+
+/**
+ * Opens a standalone window and writes the given HTML document into it.
+ * Returns the window, or null when blocked (popup blocker).
+ */
+function openHtmlWindow(windowName, html) {
+    if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
+    const win = window.open('', windowName, 'width=820,height=720');
+    if (!win || !win.document) return null;
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+    if (typeof win.focus === 'function') win.focus();
+    return win;
+}
+
+/**
+ * Rewrites and rewires the history window after a lorebook change.
+ */
+function rerenderRecentEntriesWindow(win) {
+    win.document.open();
+    win.document.write(buildRecentEntriesDocument(getRecentEntries()));
+    win.document.close();
+    wireRecentEntriesButtons(win);
+}
+
+function wireRecentEntriesButtons(win) {
+    const doc = win.document;
+    const buttons = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('button[data-index]') : [];
     for (const button of buttons) {
         button.addEventListener('click', async () => {
-            const entry = (Array.isArray(settings.recentEntries) ? settings.recentEntries : [])[Number(button.dataset.index)];
+            const entry = getRecentEntries()[Number(button.dataset.index)];
             if (!entry) return;
             if (button.classList.contains('char-saver-recent-delete')) {
                 const confirmed = await callGenericPopup(
@@ -1458,9 +1567,113 @@ function renderRecentEntries() {
             } else {
                 await setRecentEntryDisabled(entry.worldName, entry.uid, !entry.disabled);
             }
-            renderRecentEntries();
+            rerenderRecentEntriesWindow(win);
         });
     }
+}
+
+/**
+ * Opens the history (recent entries) in a new window. Falls back to a large
+ * in-app popup when the window is blocked.
+ */
+function openRecentEntriesWindow() {
+    const entries = getRecentEntries();
+    const win = openHtmlWindow('charSaverRecentEntries', buildRecentEntriesDocument(entries));
+    if (!win) {
+        callGenericPopup(
+            `<div class="char-saver-recent-popup"><h2>Character Saver – History</h2>${renderRecentEntriesRows(entries)}</div>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return null;
+    }
+    wireRecentEntriesButtons(win);
+    return win;
+}
+
+// Maximum number of decision-log entries kept.
+const MAX_DECISION_LOG_ENTRIES = 50;
+
+/**
+ * The decision log (newest first).
+ */
+function getDecisionLog() {
+    return Array.isArray(settings.decisionLog) ? settings.decisionLog : [];
+}
+
+/**
+ * Records one decision request/answer in the decision log (capped).
+ */
+function recordDecisionLog(entry) {
+    if (!Array.isArray(settings.decisionLog)) settings.decisionLog = [];
+    settings.decisionLog.unshift(entry);
+    if (settings.decisionLog.length > MAX_DECISION_LOG_ENTRIES) {
+        settings.decisionLog.length = MAX_DECISION_LOG_ENTRIES;
+    }
+    saveSettings();
+}
+
+/**
+ * Clears the decision log.
+ */
+function clearDecisionLog() {
+    settings.decisionLog = [];
+    saveSettings();
+}
+
+/**
+ * Full standalone document for the decision-log window.
+ */
+function buildDecisionLogDocument(entries) {
+    const rows = !entries.length
+        ? '<p class="empty">No decision requests recorded yet.</p>'
+        : entries.map((entry, index) => `
+<div class="entry" data-index="${index}">
+    <div>
+        <span class="badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
+        <b>${escapeHtml(entry.characterName || '')}</b>
+        <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
+    </div>
+    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}</div>
+    ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
+    <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
+    <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
+    <details><summary>Sent update</summary><pre>${escapeHtml(entry.update || '')}</pre></details>
+</div>`).join('');
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – Decision Log</title><style>${WINDOW_CSS}</style></head>`
+        + `<body><h1>Character Saver – Decision Log</h1>`
+        + `<div class="toolbar"><button id="char-saver-clear-decision-log">Clear log</button><small>Every decision-model request with the sent data, raw answer and the resulting activation decision (newest first).</small></div>`
+        + `<div id="char-saver-decision-log">${rows}</div>`
+        + `</body></html>`;
+}
+
+/**
+ * Opens the decision log in a new window (fallback: large in-app popup).
+ */
+function openDecisionLogWindow() {
+    const entries = getDecisionLog();
+    const html = buildDecisionLogDocument(entries);
+    const win = openHtmlWindow('charSaverDecisionLog', html);
+    if (!win) {
+        callGenericPopup(
+            `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${html.includes('class="entry"') ? html.split('<div id="char-saver-decision-log">')[1].split('</div>')[0] : '<p class="empty">No decision requests recorded yet.</p>'}</div>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return null;
+    }
+    const clearButton = win.document.getElementById?.('char-saver-clear-decision-log');
+    if (clearButton) {
+        clearButton.addEventListener('click', () => {
+            clearDecisionLog();
+            win.document.open();
+            win.document.write(buildDecisionLogDocument(getDecisionLog()));
+            win.document.close();
+        });
+    }
+    return win;
 }
 
 /**
@@ -2089,6 +2302,15 @@ if (typeof globalThis !== 'undefined') {
         recordRecentEntry,
         deleteRecentEntry,
         setRecentEntryDisabled,
-        renderRecentEntries,
+        getRecentEntries,
+        renderRecentEntriesRows,
+        buildRecentEntriesDocument,
+        openHtmlWindow,
+        openRecentEntriesWindow,
+        recordDecisionLog,
+        getDecisionLog,
+        clearDecisionLog,
+        buildDecisionLogDocument,
+        openDecisionLogWindow,
     };
 }
