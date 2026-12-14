@@ -382,22 +382,16 @@ test('closing comment cleanup supports append mode and explicit comment delimite
     const env = setup({ updateEndDelimiter: '<!-- update character end -->' });
     const content = '<npc_update name="Solene">Update.</npc_update>';
     const block = `<!-- update character start\n${content}\n<!-- update character end -->`;
-    env.context.chat.push({ mes: block });
-    await env.api.processUpdates(0);
+    for (let i = 0; i < 2; i++) {
+        env.context.chat.push({ mes: block });
+        await env.api.processUpdates(i);
+    }
+    // The identical block is stored only once; a different block still appends.
     assert.equal(env.world.entries[0].content, content);
-    assert.equal(env.context.chat[0].mes, '');
-    // A word-identical block is a duplicate: not appended again, but still cleaned up.
-    env.context.chat.push({ mes: block });
-    await env.api.processUpdates(1);
-    assert.equal(env.world.entries[0].content, content);
-    assert.equal(env.calls.save, 1);
-    assert.equal(env.context.chat[1].mes, '');
-    // A changed block is appended normally.
-    const changed = '<npc_update name="Solene">Update again.</npc_update>';
-    env.context.chat.push({ mes: `<!-- update character start\n${changed}\n<!-- update character end -->` });
+    const other = '<npc_update name="Solene">Different update.</npc_update>';
+    env.context.chat.push({ mes: `<!-- update character start\n${other}\n<!-- update character end -->` });
     await env.api.processUpdates(2);
-    assert.equal(env.world.entries[0].content, `${content}\n${changed}`);
-    assert.equal(env.context.chat[2].mes, '');
+    assert.equal(env.world.entries[0].content, `${content}\n${other}`);
 });
 
 test('custom non-comment delimiters preserve trailing comment openers and inner delimiter text', () => {
@@ -1275,4 +1269,122 @@ test('settings render exposes decision profile options and the recent entries me
     assert.ok(list.innerHTML.includes('Alice'));
     button.listeners.click();
     assert.equal(env.element('char_saver_recent_entries').innerHTML, '');
+});
+
+test('duplicate MESSAGE_RECEIVED events for one message save each block only once', async () => {
+    const env = setup();
+    const update = '<npc_update name="Alice">Update</npc_update>';
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Creation</npc>') + '\n' + wrap(update, true) });
+    await Promise.all([env.handlers.message(0), env.handlers.message(0), env.handlers.message(0)]);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment),
+        ['Character: Alice', 'All NPC', 'Update for Alice']);
+    assert.equal(env.world.entries[1].content, 'Known NPC=\nname=Alice');
+    assert.equal(env.world.entries[2].content, update);
+    assert.equal(env.calls.save, 2);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('separate mode: duplicate concurrent events create only one numbered entry', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const update = 'Name: Alice\nPromoted.';
+    env.context.chat.push({ mes: wrap(update, true) });
+    await Promise.all([env.handlers.message(0), env.handlers.message(0)]);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1']);
+    assert.equal(env.world.entries[0].content, update);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('identical update block twice in one message is appended only once', async () => {
+    const env = setup();
+    const update = 'Name: Alice\nPromoted to Captain.';
+    env.context.chat.push({ mes: `${wrap(update, true)}\n${wrap(update, true)}` });
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries).filter(e => (e.comment || '').startsWith('Update'));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].content, update);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('separate mode: identical update block twice in one message creates only one entry', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const update = 'Name: Alice\nPromoted to Captain.';
+    env.context.chat.push({ mes: `${wrap(update, true)}\n${wrap(update, true)}` });
+    await env.handlers.message(0);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1']);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('regenerated message with an identical update block does not append it again', async () => {
+    const env = setup();
+    const update = 'Name: Alice\nPromoted to Captain.';
+    env.context.chat.push({ mes: wrap(update, true) });
+    await env.handlers.message(0);
+    env.context.chat[0].mes = wrap(update, true);
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries).filter(e => (e.comment || '').startsWith('Update'));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].content, update);
+    assert.equal(env.calls.save, 1);
+});
+
+test('regenerated message in separate mode with identical block does not create a second entry', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const update = 'Name: Alice\nPromoted to Captain.';
+    env.context.chat.push({ mes: wrap(update, true) });
+    await env.handlers.message(0);
+    env.context.chat[0].mes = wrap(update, true);
+    await env.handlers.message(0);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1']);
+    assert.equal(env.calls.save, 1);
+});
+
+test('identical character creation twice (duplicate event) creates one entry and one All NPC line', async () => {
+    const env = setup();
+    const npc = '<npc name="Alice" role="captain">Description.</npc>';
+    env.context.chat.push({ mes: wrap(npc) });
+    await Promise.all([env.handlers.message(0), env.handlers.message(0)]);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Character: Alice', 'All NPC']);
+    assert.equal(env.world.entries[1].content, 'Known NPC=\nname=Alice, role=captain');
+    assert.equal(env.calls.save, 1);
+});
+
+test('distinct updates still append and numbered entries still increment', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    env.context.chat.push({ mes: wrap('Name: Alice\nFirst.', true) });
+    await env.handlers.message(0);
+    env.context.chat.push({ mes: wrap('Name: Alice\nSecond.', true) });
+    await env.handlers.message(1);
+    // Similar-but-different content must not be treated as duplicate.
+    env.context.chat.push({ mes: wrap('Name: Alice\nFirst. Extra line.', true) });
+    await env.handlers.message(2);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment),
+        ['Update Alice #1', 'Update Alice #2', 'Update Alice #3']);
+    assert.equal(env.calls.save, 3);
+});
+
+test('append mode: distinct updates still append to the same entry', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('Name: Alice\nFirst.', true) });
+    await env.handlers.message(0);
+    env.context.chat.push({ mes: wrap('Name: Alice\nSecond.', true) });
+    await env.handlers.message(1);
+    const entries = Object.values(env.world.entries).filter(e => (e.comment || '').startsWith('Update'));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].content, 'Name: Alice\nFirst.\nName: Alice\nSecond.');
+    assert.equal(env.calls.save, 2);
+});
+
+test('duplicate detection also matches legacy numbered entries', async () => {
+    const env = setup({ separateUpdateEntries: true }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update #4 for Alice', content: 'Name: Alice\nOld.' },
+    } } });
+    await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Name: Alice\nOld.');
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update #4 for Alice']);
+    assert.equal(env.calls.save, 0);
+    await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Name: Alice\nNew.');
+    assert.equal(env.world.entries[1].comment, 'Update Alice #5');
+    assert.equal(env.calls.save, 1);
 });
