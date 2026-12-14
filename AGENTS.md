@@ -45,14 +45,21 @@ aus der angezeigten Nachricht.
 - **Duplikatprüfung vor dem Speichern:** `isDuplicateContent` / `isDuplicateUpdate`
   vergleichen whitespace-normalisierte Inhalte; wortgleiche Einträge werden nicht erneut
   gespeichert, ihr Block gilt aber als verarbeitet (Inhalt ist ja bereits persistiert).
-- **Decision Model:** Der `ConnectionManagerRequestService` wird lazy über
-  `getContext().ConnectionManagerRequestService` aufgelöst (kein statischer Import aus
-  `shared.js`, damit das Laden der Extension auf älteren ST-Versionen nicht bricht);
-  `sendRequest(profileId, constructPrompt(messages, profileId), maxTokens, {stream:false, extractData:true, includePreset:true, includeInstruct:false})`.
-  Profile unter `extension_settings.connectionManager.profiles`. Update-Einträge werden bei
-  aktivem Decision Model mit `disable: true` gespeichert und nur bei YES aktiviert
-  (Feld `disable` ist der Kill-Switch in `world-info.js`). Testmöglichkeit: Button
-  „Test decision model" in den Settings bzw. `CharacterSaver.testDecisionModel()`.
+- **Decision Model:** Zwei Modi (`settings.decisionApiMode`, default `auto`):
+  - `chat`: `ConnectionManagerRequestService` lazy über `getContext()` auflösen (kein
+    statischer Import aus `shared.js`, damit das Laden auf älteren ST-Versionen nicht bricht);
+    `sendRequest(profileId, constructPrompt(messages, profileId), maxTokens, {stream:false, extractData:true, includePreset:true, includeInstruct:false})`;
+    nur explizites YES aktiviert.
+  - `decisions`/`systemone`: direkte Calls an `{api-url}/decisions` bzw. `{api-url}/systemone`
+    (OpenRouter System One/Jev, NanoGPT Decisions) mit `{model, questions:{relevant_update:{type:'noul', ...}}, state}`;
+    `auto` erkennt am URL-Suffix `/decisions`/`/systemone`. Chat-Route würde `/chat/completions`
+    anhängen → 404. Antwort: `answers.relevant_update.noul` >= `decisionNoulThreshold` (default 0.5)
+    bestätigt. API-Key client-seitig via `findSecret(key, profile['secret-id'])` über alle
+    `SECRET_KEYS` (braucht ggf. `allowKeysExposure`).
+  Update-Einträge werden bei aktivem Decision Model mit `disable: true` gespeichert und nur bei
+  Bestätigung aktiviert (Feld `disable` ist der Kill-Switch in `world-info.js`); der Stem wird vor
+  dem Schreiben des Updates erfasst. Testmöglichkeit: Button „Test decision model" bzw.
+  `CharacterSaver.testDecisionModel()`.
 - **Recent Entries:** Jeder erfolgreiche Save wird in `settings.recentEntries`
   (max. 50, neuste zuerst) protokolliert. Der Menüeintrag "Show recent entries" in den
   Extension-Settings listet sie und erlaubt Deaktivieren (`setRecentEntryDisabled`) bzw.

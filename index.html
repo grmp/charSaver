@@ -93,6 +93,21 @@
                     <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
                 </div>
                 <div class="marginBot5">
+                    <label for="char_saver_decision_api_mode">Decision API Mode</label>
+                    <select id="char_saver_decision_api_mode" class="text_pole">
+                        <option value="auto">Auto (detect from base URL)</option>
+                        <option value="chat">Chat Completions</option>
+                        <option value="decisions">Decisions API (/decisions)</option>
+                        <option value="systemone">System One API (/systemone)</option>
+                    </select>
+                    <small>Decision models like Jev (OpenRouter/NanoGPT) are reached via their typed-questions API, not via chat completions (which would append "/chat/completions" and 404). "Auto" detects a base URL ending in /decisions or /systemone.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_noul_threshold">Decisions Threshold (noul)</label>
+                    <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
+                    <small>Minimum probability (0..1) of the "noul" answer for an update to count as a relevant extension.</small>
+                </div>
+                <div class="marginBot5">
                     <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
                     <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
                 </div>

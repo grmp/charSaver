@@ -28,6 +28,12 @@ const defaultSettings = {
     useDecisionModel: false,
     decisionProfileId: '', // Empty: use the currently selected connection profile
     decisionMaxTokens: 512,
+    // 'auto' detects the Decisions/System One API from the profile's base URL
+    // (suffix /decisions or /systemone); 'chat' uses chat completions.
+    decisionApiMode: 'auto',
+    // Minimum "noul" probability (0..1) of the Decisions/System One answer to
+    // count as confirmation.
+    decisionNoulThreshold: 0.5,
 
     // Log of the most recently captured entries (shown via the menu entry)
     recentEntries: [],
@@ -72,7 +78,13 @@ import {
     characters,
     this_chid,
     saveSettingsDebounced,
+    getRequestHeaders,
 } from '../../../../script.js';
+
+import {
+    findSecret,
+    SECRET_KEYS,
+} from '../../../../scripts/secrets.js';
 
 import {
     METADATA_KEY,
@@ -234,6 +246,21 @@ async function renderSettings() {
                     <small>Connection profile whose LLM answers the relevance question. "(currently selected profile)" uses the active profile of the Connection Manager.</small>
                 </div>
                 <div class="marginBot5">
+                    <label for="char_saver_decision_api_mode">Decision API Mode</label>
+                    <select id="char_saver_decision_api_mode" class="text_pole">
+                        <option value="auto">Auto (detect from base URL)</option>
+                        <option value="chat">Chat Completions</option>
+                        <option value="decisions">Decisions API (/decisions)</option>
+                        <option value="systemone">System One API (/systemone)</option>
+                    </select>
+                    <small>Decision models like Jev (OpenRouter/NanoGPT) are reached via their typed-questions API, not via chat completions (which would append "/chat/completions" and 404). "Auto" detects a base URL ending in /decisions or /systemone.</small>
+                </div>
+                <div class="marginBot5">
+                    <label for="char_saver_decision_noul_threshold">Decisions Threshold (noul)</label>
+                    <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
+                    <small>Minimum probability (0..1) of the "noul" answer for an update to count as a relevant extension.</small>
+                </div>
+                <div class="marginBot5">
                     <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
                     <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
                 </div>
@@ -287,6 +314,8 @@ async function renderSettings() {
     const newLorebookNameInput = document.getElementById('char_saver_new_lorebook_name');
     const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
     const decisionProfileInput = document.getElementById('char_saver_decision_profile');
+    const decisionApiModeInput = document.getElementById('char_saver_decision_api_mode');
+    const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
     const testDecisionButton = document.getElementById('char_saver_test_decision_model');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
@@ -380,6 +409,23 @@ async function renderSettings() {
         refreshDecisionProfileSelect(decisionProfileInput);
         decisionProfileInput.addEventListener('change', () => {
             settings.decisionProfileId = decisionProfileInput.value || '';
+            saveSettings();
+        });
+    }
+
+    if (decisionApiModeInput) {
+        decisionApiModeInput.value = settings.decisionApiMode || 'auto';
+        decisionApiModeInput.addEventListener('change', () => {
+            settings.decisionApiMode = decisionApiModeInput.value || 'auto';
+            saveSettings();
+        });
+    }
+
+    if (decisionNoulThresholdInput) {
+        decisionNoulThresholdInput.value = settings.decisionNoulThreshold;
+        decisionNoulThresholdInput.addEventListener('input', () => {
+            const value = Number(decisionNoulThresholdInput.value);
+            settings.decisionNoulThreshold = value >= 0 && value <= 1 ? value : 0.5;
             saveSettings();
         });
     }
@@ -1045,11 +1091,136 @@ function parseDecisionAnswer(content) {
 }
 
 /**
+ * Resolves how the decision request is sent for a profile:
+ * - 'systemone' / 'decisions': call the Decisions/System One API directly
+ *   (POST {base}/systemone or /decisions with typed questions + state), as
+ *   used by decision models like Jev on OpenRouter or NanoGPT. A base URL
+ *   that already ends in /systemone or /decisions is used as the endpoint.
+ * - 'chat': chat completions via the host's ConnectionManagerRequestService.
+ * 'auto' picks the Decisions API when the URL suffix says so, else chat.
+ */
+function resolveDecisionEndpoint(profile) {
+    const url = String(profile?.['api-url'] || '').replace(/\/+$/, '');
+    const modeSetting = settings.decisionApiMode || 'auto';
+    if (!url) return { mode: 'chat', url: null };
+    if (/\/systemone$/i.test(url)) return { mode: 'systemone', url };
+    if (/\/decisions$/i.test(url)) return { mode: 'decisions', url };
+    if (modeSetting === 'decisions' || modeSetting === 'systemone') {
+        return { mode: modeSetting, url: `${url}/${modeSetting}` };
+    }
+    return { mode: 'chat', url: null };
+}
+
+/**
+ * Builds the typed-question payload for the Decisions/System One APIs.
+ * The question is a "noul": the probability that the statement is true.
+ * System One takes `state` as an object, Decisions as a string.
+ */
+function buildDecisionsPayload(profile, mode, characterName, existingStem, updateContent) {
+    const question = {
+        type: 'noul',
+        instructions: 'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character?',
+    };
+    if (mode === 'systemone') {
+        question.criteria = {
+            false: 'The update is redundant, off-character, or adds nothing new about the character.',
+            true: 'The update is a relevant extension of the existing character.',
+        };
+    }
+    const payload = {
+        questions: { relevant_update: question },
+        state: mode === 'systemone'
+            ? {
+                character: characterName,
+                existing_stem: existingStem || '(none)',
+                proposed_update: updateContent,
+            }
+            : [
+                `Character: ${characterName}`,
+                '',
+                'Existing character (stem):',
+                existingStem || '(none)',
+                '',
+                'Proposed update:',
+                updateContent,
+            ].join('\n'),
+    };
+    if (profile?.model) payload.model = profile.model;
+    return payload;
+}
+
+/**
+ * Parses a Decisions/System One response: answers.<question>.noul is the
+ * probability that the statement holds; confirmed at or above the threshold.
+ */
+function parseDecisionsResponse(json) {
+    const answer = json?.answers?.relevant_update;
+    const noul = typeof answer?.noul === 'number' ? answer.noul : null;
+    const threshold = typeof settings.decisionNoulThreshold === 'number'
+        && settings.decisionNoulThreshold >= 0 && settings.decisionNoulThreshold <= 1
+        ? settings.decisionNoulThreshold : 0.5;
+    return {
+        raw: JSON.stringify(json ?? null),
+        noul,
+        confirmed: noul !== null && noul >= threshold,
+    };
+}
+
+/**
+ * Reads the profile's API key via the host secret store. The server only
+ * exposes key values when allowKeysExposure is enabled; otherwise null.
+ */
+async function findProfileSecretValue(profile) {
+    const secretId = profile?.['secret-id'];
+    if (!secretId) return null;
+    for (const key of Object.values(SECRET_KEYS)) {
+        const value = await findSecret(key, secretId);
+        if (value) return value;
+    }
+    return null;
+}
+
+/**
+ * Calls a Decisions/System One endpoint directly (decision models like Jev
+ * are not reachable through the chat-completions route, which always appends
+ * /chat/completions to the base URL).
+ */
+async function sendDecisionsRequest(endpoint, profile, characterName, existingStem, updateContent) {
+    const apiKey = await findProfileSecretValue(profile);
+    const headers = {
+        'Content-Type': 'application/json',
+        ...getRequestHeaders({ omitContentType: true }),
+    };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const response = await fetch(endpoint.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildDecisionsPayload(profile, endpoint.mode, characterName, existingStem, updateContent)),
+    });
+    const json = await response.json().catch(() => null);
+    if (!response.ok || json?.error) {
+        const message = String(json?.error?.message || `HTTP ${response.status}`);
+        const authHint = (response.status === 401 || response.status === 403)
+            ? ' (the API key could not be read client-side; enable allowKeysExposure in config.yaml or use chat mode)'
+            : '';
+        throw new Error(`${message}${authHint}`);
+    }
+    return { endpoint, ...parseDecisionsResponse(json) };
+}
+
+/**
  * Sends one decision request through the given profile and returns the raw
  * answer plus the parsed decision. Shared by the update gating and the
  * manual test hook.
  */
 async function sendDecisionRequest(service, profileId, characterName, existingStem, updateContent) {
+    const profile = getDecisionProfile();
+    const endpoint = resolveDecisionEndpoint(profile);
+    if (endpoint.mode !== 'chat') {
+        return { profileId, mode: endpoint.mode, url: endpoint.url,
+            ...await sendDecisionsRequest(endpoint, profile, characterName, existingStem, updateContent) };
+    }
+
     const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
         ? settings.decisionMaxTokens : 512;
     const messages = buildDecisionMessages(characterName, existingStem, updateContent);
@@ -1066,7 +1237,7 @@ async function sendDecisionRequest(service, profileId, characterName, existingSt
     );
     const raw = response && typeof response === 'object' && 'content' in response
         ? String(response.content ?? '') : String(response ?? '');
-    return { profileId, raw, confirmed: parseDecisionAnswer(raw) };
+    return { profileId, mode: 'chat', raw, confirmed: parseDecisionAnswer(raw) };
 }
 
 /**
@@ -1109,8 +1280,11 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
 // Shown when a decision request fails, to make profile misconfiguration
 // (wrong base URL, model id, API key) obvious from the test button.
 const DECISION_ERROR_HINT = 'Check the profile\'s API, Base URL, API key and Model ID. '
-    + 'For OpenAI-compatible endpoints the "/chat/completions" suffix is appended automatically '
-    + '(e.g. use https://openrouter.ai/api/v1, not a URL that already contains extra path segments).';
+    + 'Chat-completion endpoints get "/chat/completions" appended automatically by SillyTavern. '
+    + 'Decision models (e.g. Jev/System One, Decisions API on OpenRouter/NanoGPT) are called directly at '
+    + '"/api/v1/systemone" or "/api/v1/decisions" — set the profile Base URL to the API root '
+    + '(e.g. https://openrouter.ai/api/v1) or to the endpoint itself, and pick the matching API mode. '
+    + 'Reading the profile\'s API key client-side may require allowKeysExposure in config.yaml.';
 
 /**
  * Manual test hook for the decision model: sends a sample relevance question
@@ -1140,27 +1314,30 @@ async function testDecisionModel() {
     const sampleStem = 'Name: Test Dummy\nRole: test subject\nDescription: A sample character used only to test the decision model.';
     const sampleUpdate = '<npc_update name="Test Dummy">Test Dummy learns a completely new skill.</npc_update>';
 
+    const endpoint = resolveDecisionEndpoint(profile);
     const profileLine = `<p><b>Profile:</b> ${escapeHtml(profile?.name || String(profileId))} (${escapeHtml(String(profileId))})`
         + `${profile?.model ? ` — <b>Model:</b> ${escapeHtml(String(profile.model))}` : ''}`
         + `${profile?.api ? ` — <b>API:</b> ${escapeHtml(String(profile.api))}` : ''}`
-        + `${profile?.['api-url'] ? ` — <b>Base URL:</b> ${escapeHtml(String(profile['api-url']))}` : ''}</p>`;
+        + `${profile?.['api-url'] ? ` — <b>Base URL:</b> ${escapeHtml(String(profile['api-url']))}` : ''}</p>`
+        + `<p><b>Mode:</b> ${escapeHtml(endpoint.mode)}${endpoint.url ? ` — <b>Endpoint:</b> ${escapeHtml(endpoint.url)}` : ''}</p>`;
 
     try {
         const result = await sendDecisionRequest(service, profileId, 'Test Dummy', sampleStem, sampleUpdate);
-        console.log(`[${MODULE_NAME}] Decision model test on '${profileId}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
+        console.log(`[${MODULE_NAME}] Decision model test on '${profileId}' (${result.mode}): ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
         if (typeof toastr !== 'undefined') {
             toastr.info(`Decision model '${profile?.name || profileId}' answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
         }
         await callGenericPopup(
             `<h3>Decision model test</h3>`
             + profileLine
-            + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}</p>`
+            + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}`
+            + (typeof result.noul === 'number' ? ` — noul ${result.noul}` : '') + `</p>`
             + `<p><b>Raw response:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(result.raw)}</pre>`,
             POPUP_TYPE.TEXT,
             '',
             { wide: true, large: true, okButton: 'Close' }
         );
-        return { ok: true, ...profileInfo, raw: result.raw, confirmed: result.confirmed };
+        return { ok: true, ...profileInfo, mode: result.mode, url: result.url || null, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed };
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
@@ -1583,6 +1760,9 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
             }
 
             const decisionMode = settings.useDecisionModel === true;
+            // Capture the stem before this update is written, so the decision
+            // question compares against the pre-existing character only.
+            const existingStem = decisionMode ? findCharacterStem(worldData, characterName) : '';
             const number = separateUpdates ? nextUpdateNumber(worldData, worldName, characterName) : null;
             const existingEntry = separateUpdates ? null : findUpdateEntry(worldData, characterName);
 
@@ -1629,7 +1809,7 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
             if (decisionMode && processing.canProcess()) {
                 const confirmed = await askDecisionModel(
                     characterName,
-                    findCharacterStem(worldData, characterName),
+                    existingStem,
                     updateContent
                 );
                 if (confirmed && processing.canProcess()) {
@@ -1936,9 +2116,14 @@ if (typeof globalThis !== 'undefined') {
         getDecisionProfile,
         formatDecisionError,
         getConnectionManagerRequestService,
+        resolveDecisionEndpoint,
         buildDecisionMessages,
+        buildDecisionsPayload,
         parseDecisionAnswer,
+        parseDecisionsResponse,
         sendDecisionRequest,
+        sendDecisionsRequest,
+        findProfileSecretValue,
         askDecisionModel,
         testDecisionModel,
         recordRecentEntry,
