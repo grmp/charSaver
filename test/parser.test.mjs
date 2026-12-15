@@ -1750,3 +1750,93 @@ test('decision log window renders entries with raw answer and sent data', async 
     assert.equal(blocked, null);
     assert.ok(env.context.__popupCalls.at(-1)[0].includes('Decision Log'));
 });
+
+// --- Stage 0: log redaction, delimiter validation, failed-save toasts ------
+
+test('settings logs never contain the decision API key', async () => {
+    const env = setup({ decisionConnection: { baseUrl: 'https://api.test/v1', model: 'm', apiKey: 'sk-first-secret' } });
+    await vm.runInContext('renderSettings()', env.context);
+    const logs = [];
+    env.context.console = { log: (...args) => logs.push(args), warn() {}, error() {}, debug() {} };
+    const key = env.element('char_saver_decision_api_key');
+    key.value = 'sk-second-secret';
+    key.listeners.input();
+    assert.ok(logs.length > 0);
+    const dumped = JSON.stringify(logs);
+    assert.ok(!dumped.includes('sk-second-secret'), 'logged settings must not contain the new key');
+    assert.ok(!dumped.includes('sk-first-secret'), 'logged settings must not contain the old key');
+    assert.ok(dumped.includes('(set)'), 'the redaction placeholder must be visible');
+    assert.equal(env.context.extension_settings.characterSaver.decisionConnection.apiKey, 'sk-second-secret');
+});
+
+test('empty delimiters disable detection instead of matching everywhere', () => {
+    const env = setup({ startDelimiter: '', endDelimiter: '' });
+    assert.equal(env.api.detectCharacterBlocks('any text').length, 0);
+    assert.equal(env.api.detectUpdateBlocks(wrap('Name: Alice', true)).length, 1);
+    const other = setup({ updateStartDelimiter: '', updateEndDelimiter: '' });
+    assert.equal(other.api.detectUpdateBlocks('any text').length, 0);
+    assert.equal(other.api.detectCharacterBlocks(wrap('Name: Alice')).length, 1);
+});
+
+test('delimiter validation warns about empty, identical and overlapping delimiters', async () => {
+    const env = setup();
+    await vm.runInContext('renderSettings()', env.context);
+    const warning = env.element('char_saver_delimiter_warning');
+    assert.equal(warning.hidden, true);
+    assert.equal(warning.textContent, '');
+
+    const start = env.element('char_saver_start_delimiter');
+    start.value = '';
+    start.listeners.input();
+    assert.equal(warning.hidden, false);
+    assert.ok(warning.textContent.includes('Character start delimiter is empty'));
+
+    start.value = '<!-- new character start';
+    start.listeners.input();
+    const updateStart = env.element('char_saver_update_start_delimiter');
+    updateStart.value = '<!-- new character start';
+    updateStart.listeners.input();
+    assert.ok(warning.textContent.includes('start delimiters are identical'));
+
+    updateStart.value = '<!-- update character start';
+    updateStart.listeners.input();
+    assert.equal(warning.hidden, true);
+
+    updateStart.value = '<!-- new character start extra';
+    updateStart.listeners.input();
+    assert.ok(warning.textContent.includes('start delimiters overlap'));
+});
+
+test('a failed character save warns via toast and keeps the block', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args), success() {}, info() {} };
+    const save = env.context.saveWorldInfo;
+    env.context.saveWorldInfo = async () => { throw new Error('save failed'); };
+    const original = wrap('<npc name="Alice">Description.</npc>');
+    env.context.chat.push({ mes: original });
+    await env.api.processMessage(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /Could not save 1 character block/);
+
+    env.context.saveWorldInfo = save;
+    warnings.length = 0;
+    env.context.chat.push({ mes: wrap('<npc name="Bob">Description.</npc>') });
+    await env.api.processMessage(1);
+    assert.equal(warnings.length, 0);
+    assert.ok(Object.values(env.world.entries).some(e => e.comment === 'Character: Bob'));
+});
+
+test('a failed update save warns via toast and keeps the block', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args), success() {}, info() {} };
+    env.context.saveWorldInfo = async () => { throw new Error('save failed'); };
+    const original = wrap('<npc_update name="Alice">Update.</npc_update>', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /Could not save 1 update block/);
+});

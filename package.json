@@ -1,0 +1,14 @@
+{
+    "name": "charsaver",
+    "version": "1.2.0",
+    "private": true,
+    "description": "SillyTavern extension: saves AI-introduced NPC blocks as chat lorebook entries",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "test": "node --test test/*.test.mjs"
+    },
+    "engines": {
+        "node": ">=18"
+    }
+}

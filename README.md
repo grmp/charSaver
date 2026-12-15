@@ -16,7 +16,7 @@ A SillyTavern extension that automatically creates chat lorebook entries when th
   - `<npc name="John Doe">...</npc>` and `<npc_update name="John Doe">...</npc_update>` inside the configured delimiters
 - Auto-creates a lorebook if none exists (names never contain ":")
 - **Duplicate protection**: Word-identical entries are detected before saving and not stored again (whitespace-only differences still count as identical); the delimiter block is still removed because the content is already in the lorebook
-- **Decision model**: Optionally gates update entries through an LLM of a SillyTavern connection profile. The update entry is saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character
+- **Decision model**: Optionally gates update entries through an LLM reached via the extension's own connection (base URL, model, API key in the extension settings, independent of SillyTavern connection profiles). The update entry is saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character
 - **Recent entries**: A menu entry in the extension settings lists the last captured character/update entries and allows deactivating or deleting them directly in the lorebook
 - Shows toast notifications when characters are added or updated
 
@@ -24,7 +24,7 @@ A SillyTavern extension that automatically creates chat lorebook entries when th
 
 1. In SillyTavern, go to **Extensions → Manage Extensions**
 2. Click the **Install from URL** button
-3. Paste this URL: `https://github.com/hornysilicon/charSaver`
+3. Paste this URL: `https://github.com/grmp/charSaver`
 4. Click **Install**
 5. Enable the extension in the extensions list
 
@@ -263,7 +263,12 @@ The extension will automatically create a lorebook for your chat if one doesn't 
 
 - `manifest.json` - Extension metadata
 - `index.js` - Main extension logic
+- `index.html` - Settings markup (mirrored into `renderSettings()` in `index.js`, enforced by `test/settings-ui.test.mjs`)
+- `style.css` - Layout styling of the settings panel
 - `README.md` - This file
+- `HANDOFF.md` - Architecture overview for contributors
+- `package.json` - npm test script (`npm test` runs the test suite)
+- `test/parser.test.mjs`, `test/settings-ui.test.mjs` - Regression tests
 
 ## License
 
@@ -275,4 +280,4 @@ Original: hornysilicon
 
 ## Version
 
-1.1.0
+1.2.0

@@ -13,3 +13,11 @@
     gap: 5px;
     flex-wrap: wrap;
 }
+
+/* Inline warning about delimiter settings that cannot work
+   (empty or overlapping delimiters). */
+.character_saver_settings .char_saver_warning {
+    color: var(--warning, #e6a23c);
+    margin: 5px 0;
+    white-space: pre-line;
+}

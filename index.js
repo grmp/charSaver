@@ -118,6 +118,18 @@ import {
 console.log(`[${MODULE_NAME}] All imports successful`);
 
 /**
+ * Returns a copy of the settings that is safe to log: the decision
+ * connection's API key is replaced by a placeholder.
+ */
+function redactSettingsForLog() {
+    const connection = settings.decisionConnection;
+    return {
+        ...settings,
+        decisionConnection: { ...connection, apiKey: connection?.apiKey ? '(set)' : '' },
+    };
+}
+
+/**
  * Loads settings from extension_settings
  */
 function loadSettings() {
@@ -136,10 +148,10 @@ function loadSettings() {
                 saveSettings();
             }
         }
-        console.log(`[${MODULE_NAME}] Settings loaded:`, settings);
+        console.log(`[${MODULE_NAME}] Settings loaded`, redactSettingsForLog());
     } else {
         settings = { ...defaultSettings };
-        console.log(`[${MODULE_NAME}] Using default settings:`, settings);
+        console.log(`[${MODULE_NAME}] Using default settings`, redactSettingsForLog());
     }
 }
 
@@ -150,7 +162,7 @@ function saveSettings() {
     if (extension_settings) {
         extension_settings.characterSaver = { ...settings };
         saveSettingsDebounced();
-        console.log(`[${MODULE_NAME}] Settings saved:`, settings);
+        console.log(`[${MODULE_NAME}] Settings saved`, redactSettingsForLog());
     }
 }
 
@@ -193,6 +205,8 @@ async function renderSettings() {
                 </div>
                 <small>History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. Both open in a new window.</small>
             </div>
+
+            <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>
 
             <hr class="sysHR">
 
@@ -416,6 +430,7 @@ async function renderSettings() {
         startInput.addEventListener('input', () => {
             settings.startDelimiter = startInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -424,6 +439,7 @@ async function renderSettings() {
         endInput.addEventListener('input', () => {
             settings.endDelimiter = endInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -432,6 +448,7 @@ async function renderSettings() {
         updateStartInput.addEventListener('input', () => {
             settings.updateStartDelimiter = updateStartInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -440,6 +457,7 @@ async function renderSettings() {
         updateEndInput.addEventListener('input', () => {
             settings.updateEndDelimiter = updateEndInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -518,6 +536,8 @@ async function renderSettings() {
             openRecentEntriesWindow();
         });
     }
+
+    refreshDelimiterWarning();
 
     console.log(`[${MODULE_NAME}] Settings UI rendered`);
 }
@@ -609,9 +629,62 @@ function escapeRegExp(string) {
 }
 
 /**
+ * Delimiter configurations that cannot work: empty delimiters (nothing is
+ * detected) or creation/update delimiters that are identical or overlap (the
+ * same text would be detected as both kinds). The delimiters themselves stay
+ * exactly as configured; this only reports the problem.
+ */
+function validateDelimiterSettings() {
+    const problems = [];
+    const start = String(settings.startDelimiter ?? '');
+    const end = String(settings.endDelimiter ?? '');
+    const updateStart = String(settings.updateStartDelimiter ?? '');
+    const updateEnd = String(settings.updateEndDelimiter ?? '');
+
+    if (!start.trim()) problems.push('Character start delimiter is empty; character introductions are not detected.');
+    if (!end.trim()) problems.push('Character end delimiter is empty; character introductions are not detected.');
+    if (!updateStart.trim()) problems.push('Update start delimiter is empty; character updates are not detected.');
+    if (!updateEnd.trim()) problems.push('Update end delimiter is empty; character updates are not detected.');
+
+    // Detection is case-insensitive, so the comparison must be too.
+    const startA = start.trim().toLowerCase();
+    const endA = end.trim().toLowerCase();
+    const startB = updateStart.trim().toLowerCase();
+    const endB = updateEnd.trim().toLowerCase();
+    if (startA && startA === startB) problems.push('Character and update start delimiters are identical; blocks cannot be told apart.');
+    if (endA && endA === endB) problems.push('Character and update end delimiters are identical; blocks cannot be told apart.');
+    if (startA && startB && startA !== startB && (startA.includes(startB) || startB.includes(startA))) {
+        problems.push('Character and update start delimiters overlap; blocks may be detected twice.');
+    }
+    if (endA && endB && endA !== endB && (endA.includes(endB) || endB.includes(endA))) {
+        problems.push('Character and update end delimiters overlap; blocks may be detected twice.');
+    }
+    return problems;
+}
+
+/**
+ * Shows or hides the delimiter warning in the settings panel.
+ */
+function refreshDelimiterWarning() {
+    const warning = document.getElementById('char_saver_delimiter_warning');
+    if (!warning) return;
+    const problems = validateDelimiterSettings();
+    warning.textContent = problems.join(' ');
+    warning.hidden = problems.length === 0;
+}
+
+/**
+ * Empty delimiters would match everywhere; detection is skipped instead.
+ */
+function hasDelimiterPair(startDelimiter, endDelimiter) {
+    return String(startDelimiter ?? '').trim() !== '' && String(endDelimiter ?? '').trim() !== '';
+}
+
+/**
  * Detects all character introduction blocks in a message
  */
 function detectCharacterBlocks(messageContent) {
+    if (!hasDelimiterPair(START_DELIMITER(), END_DELIMITER())) return [];
     const blocks = [];
     const regex = new RegExp(
         `${escapeRegExp(START_DELIMITER())}([\\s\\S]*?)${escapeRegExp(END_DELIMITER())}`,
@@ -630,6 +703,7 @@ function detectCharacterBlocks(messageContent) {
  * Detects all character progression update blocks in a message
  */
 function detectUpdateBlocks(messageContent) {
+    if (!hasDelimiterPair(settings.updateStartDelimiter, settings.updateEndDelimiter)) return [];
     const blocks = [];
     const regex = new RegExp(
         `${escapeRegExp(settings.updateStartDelimiter)}([\\s\\S]*?)${escapeRegExp(settings.updateEndDelimiter)}`,
@@ -2072,6 +2146,7 @@ async function processMessage(messageId, processing = createProcessingContext())
 
         const createdCharacters = [];
         let remainingMessage = messageContent;
+        let failedBlocks = 0;
 
         for (const block of characterBlocks) {
             if (!processing.canProcess()) break;
@@ -2088,7 +2163,11 @@ async function processMessage(messageId, processing = createProcessingContext())
                 if (success) {
                     createdCharacters.push(characterData.name);
                     remainingMessage = remainingMessage.replace(new RegExp(`\\s*${escapeRegExp(block)}\\s*`), '').trim();
+                } else {
+                    failedBlocks++;
                 }
+            } else {
+                failedBlocks++;
             }
         }
 
@@ -2110,6 +2189,16 @@ async function processMessage(messageId, processing = createProcessingContext())
             }
 
             console.log(`[${MODULE_NAME}] Created entries for: ${names}`);
+        }
+
+        // Failed saves leave their blocks in the message for a later retry;
+        // make that visible instead of failing silently.
+        if (failedBlocks > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+            toastr.warning(
+                `Could not save ${failedBlocks} character block(s); they remain in the message.`,
+                `${MODULE_NAME}`,
+                { timeOut: 6000, preventDuplicates: true }
+            );
         }
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing message:`, error);
@@ -2194,6 +2283,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
 
         const updatedCharacters = [];
         let remainingMessage = messageContent;
+        let failedCount = 0;
 
         for (const block of updateBlocks) {
             const parts = splitUpdateBlock(block);
@@ -2223,6 +2313,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
                     remainingMessage = remainingMessage.replace(new RegExp(`\\s*${escapeRegExp(block)}\\s*`), '').trim();
                 }
             }
+            failedCount += failedParts.length;
         }
 
         // A save already sent may finish after pausing; remove only its saved parts.
@@ -2246,6 +2337,16 @@ async function processUpdates(messageId, processing = createProcessingContext())
             console.log(`[${MODULE_NAME}] Updated entries for: ${names}`);
             // Trigger UI refresh after all updates are done
             updateWorldInfoList();
+        }
+
+        // Failed saves leave their blocks in the message for a later retry;
+        // make that visible instead of failing silently.
+        if (failedCount > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+            toastr.warning(
+                `Could not save ${failedCount} update block(s); they remain in the message.`,
+                `${MODULE_NAME}`,
+                { timeOut: 6000, preventDuplicates: true }
+            );
         }
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing updates:`, error);
