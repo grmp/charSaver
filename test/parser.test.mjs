@@ -56,7 +56,10 @@ function setup(customSettings = {}, initialWorlds = {}) {
             return {
                 ok: true,
                 status: 200,
-                json: async () => ({ answers: { relevant_update: { noul: context.__noul ?? 0.9, type: 'noul' } } }),
+                json: async () => ({ answers: {
+                    on_character: { noul: context.__noulOnCharacter ?? context.__noul ?? 0.9, type: 'noul' },
+                    adds_new_information: { noul: context.__noulNewInfo ?? context.__noul ?? 0.9, type: 'noul' },
+                } }),
             };
         },
         deleteWorldInfoEntry: async (data, uid) => {
@@ -1583,9 +1586,15 @@ test('systemone base URL is called directly with a typed noul question and Beare
     assert.equal(call.options.headers.Authorization, 'Bearer sk-test-key');
     const body = JSON.parse(call.options.body);
     assert.equal(body.model, 'jev-latest');
-    assert.equal(body.questions.relevant_update.type, 'noul');
-    assert.ok(body.questions.relevant_update.instructions.includes('relevant extension'));
-    assert.ok(body.questions.relevant_update.criteria.true);
+    assert.equal(body.questions.on_character.type, 'noul');
+    assert.equal(body.questions.adds_new_information.type, 'noul');
+    assert.match(body.questions.on_character.instructions, /`proposed_update`/);
+    assert.match(body.questions.on_character.instructions, /`character`/);
+    assert.match(body.questions.adds_new_information.instructions, /`existing_stem`/);
+    assert.ok(body.questions.on_character.criteria.true);
+    assert.ok(body.questions.on_character.criteria.false);
+    assert.ok(body.questions.adds_new_information.criteria.true);
+    assert.ok(body.questions.adds_new_information.criteria.false);
     assert.equal(body.state.character, 'Test Dummy');
     assert.match(body.state.proposed_update, /new skill/);
 });
@@ -1601,8 +1610,12 @@ test('decisions mode appends /decisions to the base URL and uses a string state'
     assert.equal(env.context.__fetchCalls[0].options.headers.Authorization, 'Bearer sk-nano');
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.equal(typeof body.state, 'string');
-    assert.match(body.state, /Test Dummy/);
-    assert.equal(body.questions.relevant_update.criteria, undefined);
+    assert.match(body.state, /character: Test Dummy/);
+    assert.match(body.state, /existing_stem:/);
+    assert.match(body.state, /proposed_update:/);
+    assert.ok(body.questions.on_character.criteria.true);
+    assert.ok(body.questions.on_character.criteria.false);
+    assert.ok(body.questions.adds_new_information.criteria.true);
     assert.equal(body.model, 'liquid/d1.2');
 });
 
@@ -1627,6 +1640,62 @@ test('noul below the threshold does not confirm; HTTP errors are reported with s
     assert.equal(unauthorized.ok, false);
     assert.match(unauthorized.error, /HTTP 401/);
     assert.match(unauthorized.error, /API key/);
+});
+
+test('confirmation requires every noul question to reach the threshold (AND); reported noul is the minimum', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__noulOnCharacter = 0.99;
+    env.context.__noulNewInfo = 0.3;
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.confirmed, false);
+    assert.equal(result.noul, 0.3);
+    assert.equal(result.nouls.on_character, 0.99);
+    assert.equal(result.nouls.adds_new_information, 0.3);
+
+    env.context.__noulOnCharacter = 0.99;
+    env.context.__noulNewInfo = 0.99;
+    const both = await env.api.testDecisionModel();
+    assert.equal(both.confirmed, true);
+    assert.equal(both.noul, 0.99);
+
+    // a missing answer for one question means no confirmation
+    env.context.__fetchResponder = async () => ({
+        ok: true, status: 200,
+        json: async () => ({ answers: { on_character: { noul: 0.99, type: 'noul' } } }),
+    });
+    const partial = await env.api.testDecisionModel();
+    assert.equal(partial.confirmed, false);
+    assert.equal(partial.noul, null);
+});
+
+test('long stems are capped in the sent prompt but logged in full', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    const longStem = 'x'.repeat(10000);
+    const confirmed = await env.api.askDecisionModel('Alice', longStem, 'Learns to fly.');
+    assert.equal(confirmed, true);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.state.existing_stem, /earlier entries truncated/);
+    assert.ok(body.state.existing_stem.length < 10000);
+    const log = env.context.extension_settings.characterSaver.decisionLog;
+    assert.equal(log[0].stem.length, 10000);
+
+    // short stems pass through unchanged
+    const env2 = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    await env2.api.askDecisionModel('Alice', 'short stem', 'Learns to fly.');
+    const body2 = JSON.parse(env2.context.__fetchCalls[0].options.body);
+    assert.equal(body2.state.existing_stem, 'short stem');
+    assert.equal(env2.api.truncateStemForPrompt('abc', 10), 'abc');
+    assert.equal(env2.api.truncateStemForPrompt('abcdef', 3), '\n[... earlier entries truncated ...]\ndef');
+});
+
+test('chat mode asks the positive, concrete relevance question', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    await env.api.testDecisionModel();
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.messages[1].content, /not already present in the existing character stem/);
+    assert.match(body.messages[1].content, /Answer only with YES or NO/);
 });
 
 test('decision gating through the event path uses the systemone endpoint and threshold', async () => {

@@ -56,9 +56,15 @@ aus der angezeigten Nachricht.
   kein `ConnectionManagerRequestService`. Zwei Modi (`settings.decisionApiMode`, default `auto`):
   - `chat`: POST `{baseUrl}/chat/completions` mit OpenAI-Messages; nur explizites YES aktiviert.
   - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One/Jev, NanoGPT)
-    mit `{model, questions:{relevant_update:{type:'noul', ...}}, state}`; `auto` erkennt am URL-Suffix
-    `/decisions`/`/systemone`. Chat-Route würde `/chat/completions` anhängen → 404. Antwort:
-    `answers.relevant_update.noul` >= `decisionNoulThreshold` (default 0.5) bestätigt.
+    mit `{model, questions:{on_character, adds_new_information}, state}` — zwei atomare
+    `noul`-Fragen (eine Judgment pro Frage, `instructions` referenzieren die State-Felder per
+    Backtick) mit `criteria:{true, false}` in **beiden** Modi; `state` ist bei `systemone` ein
+    Objekt (`character`/`existing_stem`/`proposed_update`), bei `decisions` (NanoGPT-Format) ein
+    String mit gleichnamigen Labels. Der Stem wird vor dem Senden auf `MAX_STEM_PROMPT_CHARS`
+    (4000, Tail mit Truncation-Marker) gekappt, das Decision-Log hält den vollen Stem. `auto`
+    erkennt am URL-Suffix `/decisions`/`/systemone`. Chat-Route würde `/chat/completions` anhängen
+    → 404. Antwort: alle `answers.<frage>.noul` >= `decisionNoulThreshold` (default 0.5)
+    bestätigen — reported `noul` ist das Minimum (Binding-Question), `nouls` die Einzelwerte.
   - Alte `decisionProfileId`-Einstellung wird beim Laden migriert (Base-URL + Model; Key nicht lesbar).
   Update-Einträge werden bei aktivem Decision Model mit `disable: true` gespeichert und nur bei
   Bestätigung aktiviert (Feld `disable` ist der Kill-Switch in `world-info.js`); der Stem wird vor

@@ -297,7 +297,7 @@ async function renderSettings() {
                             <input id="char_saver_use_decision_model" type="checkbox">
                             <span>Review updates with a decision model</span>
                         </label>
-                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant extension of the existing character. Errors or a missing connection leave the entry deactivated.</small>
+                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). Errors or a missing connection leave the entry deactivated.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
@@ -307,7 +307,7 @@ async function renderSettings() {
                     <div class="marginBot5">
                         <label for="char_saver_decision_model">Model</label>
                         <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest" spellcheck="false">
-                        <small>Model name as expected by the provider, e.g. jev-latest.</small>
+                        <small>Model name as expected by the provider. Pin a version (e.g. typesafe/jev-1.13) for reproducible decisions; aliases like jev-latest may change.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_api_key">API key</label>
@@ -327,7 +327,7 @@ async function renderSettings() {
                     <div class="marginBot5">
                         <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
                         <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
-                        <small>Minimum probability (0..1) for the "noul" answer to confirm an update as a relevant extension.</small>
+                        <small>Minimum probability (0..1) per question — an update is confirmed only if every question reaches it. Calibrate on your own data via the decision log; 0.5 is a neutral starting point.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_max_tokens">Max tokens</label>
@@ -1084,6 +1084,41 @@ const DECISION_SYSTEM_PROMPT = 'You are a strict decision model for a lorebook (
     + 'Decide whether a proposed update is a relevant extension of the existing character. '
     + 'Answer only with YES or NO.';
 
+// The typed-questions request asks two atomic noul questions (one judgment
+// each, per decision-model best practice) and confirms only if every answer
+// reaches the threshold. `instructions` reference the state fields by name.
+const DECISION_QUESTIONS = [
+    {
+        key: 'on_character',
+        instructions: 'Does `proposed_update` concern the character `character` — not a different person, faction, or topic?',
+        criteria: {
+            true: 'Every statement in `proposed_update` is about the character `character`.',
+            false: 'The update is about a different person, faction, or topic, or about no specific character.',
+        },
+    },
+    {
+        key: 'adds_new_information',
+        instructions: 'Does `proposed_update` state at least one fact about the character that is not already stated or directly implied in `existing_stem`?',
+        criteria: {
+            true: 'At least one statement in `proposed_update` is new information about the character and does not contradict `existing_stem`.',
+            false: 'Every statement in `proposed_update` is already stated or directly implied in `existing_stem`, or contradicts it.',
+        },
+    },
+];
+
+// Cap for the stem sent to the decision model; the decision log still records
+// the full stem.
+const MAX_STEM_PROMPT_CHARS = 4000;
+
+/**
+ * Keeps the tail of a long stem so the prompt stays within a reasonable size.
+ */
+function truncateStemForPrompt(stem, max = MAX_STEM_PROMPT_CHARS) {
+    const text = String(stem || '');
+    if (text.length <= max) return text;
+    return `\n[... earlier entries truncated ...]\n${text.slice(text.length - max)}`;
+}
+
 /**
  * Normalizes text for word-identical comparison: whitespace runs collapse to
  * single spaces and the ends are trimmed, so formatting-only differences do not
@@ -1221,7 +1256,7 @@ function buildDecisionMessages(characterName, existingStem, updateContent) {
         'Proposed update:',
         updateContent,
         '',
-        'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character? Answer only with YES or NO.',
+        'Does the proposed update add at least one new, non-contradicting fact about the character that is not already present in the existing character stem? Answer only with YES or NO.',
     ].join('\n');
     return [
         { role: 'system', content: DECISION_SYSTEM_PROMPT },
@@ -1238,22 +1273,23 @@ function parseDecisionAnswer(content) {
 
 /**
  * Builds the typed-question payload for the Decisions/System One APIs.
- * The question is a "noul": the probability that the statement is true.
- * System One takes `state` as an object, Decisions as a string.
+ * Two atomic "noul" questions are asked (one judgment each); the update is
+ * confirmed only if every answer reaches the threshold. Both APIs accept
+ * `criteria` with `true`/`false` descriptions. System One takes `state` as an
+ * object, Decisions (NanoGPT format) as a string with labeled sections; the
+ * labels use the same field names the instructions reference.
  */
 function buildDecisionsPayload(mode, characterName, existingStem, updateContent) {
-    const question = {
-        type: 'noul',
-        instructions: 'Is the proposed update a relevant extension of the existing character, i.e. new and non-redundant information about this character?',
-    };
-    if (mode === 'systemone') {
-        question.criteria = {
-            false: 'The update is redundant, off-character, or adds nothing new about the character.',
-            true: 'The update is a relevant extension of the existing character.',
+    const questions = {};
+    for (const question of DECISION_QUESTIONS) {
+        questions[question.key] = {
+            type: 'noul',
+            instructions: question.instructions,
+            criteria: { true: question.criteria.true, false: question.criteria.false },
         };
     }
     const payload = {
-        questions: { relevant_update: question },
+        questions,
         state: mode === 'systemone'
             ? {
                 character: characterName,
@@ -1261,12 +1297,12 @@ function buildDecisionsPayload(mode, characterName, existingStem, updateContent)
                 proposed_update: updateContent,
             }
             : [
-                `Character: ${characterName}`,
+                `character: ${characterName}`,
                 '',
-                'Existing character (stem):',
+                'existing_stem:',
                 existingStem || '(none)',
                 '',
-                'Proposed update:',
+                'proposed_update:',
                 updateContent,
             ].join('\n'),
     };
@@ -1276,18 +1312,27 @@ function buildDecisionsPayload(mode, characterName, existingStem, updateContent)
 }
 
 /**
- * Parses a Decisions/System One response: answers.<question>.noul is the
- * probability that the statement holds; confirmed at or above the threshold.
+ * Parses a Decisions/System One response: each question's `noul` is the
+ * probability that the statement holds; the update is confirmed only if
+ * every question reaches the threshold. The reported `noul` is the minimum
+ * (the binding question); `nouls` holds the per-question values.
  */
 function parseDecisionsResponse(json) {
-    const answer = json?.answers?.relevant_update;
-    const noul = typeof answer?.noul === 'number' ? answer.noul : null;
     const threshold = typeof settings.decisionNoulThreshold === 'number'
         && settings.decisionNoulThreshold >= 0 && settings.decisionNoulThreshold <= 1
         ? settings.decisionNoulThreshold : 0.5;
+    const answers = json?.answers || {};
+    const nouls = {};
+    for (const question of DECISION_QUESTIONS) {
+        const value = answers[question.key]?.noul;
+        nouls[question.key] = typeof value === 'number' ? value : null;
+    }
+    const values = DECISION_QUESTIONS.map(question => nouls[question.key]).filter(value => value !== null);
+    const noul = values.length === DECISION_QUESTIONS.length ? Math.min(...values) : null;
     return {
         raw: JSON.stringify(json ?? null),
         noul,
+        nouls,
         confirmed: noul !== null && noul >= threshold,
     };
 }
@@ -1345,11 +1390,13 @@ async function sendDecisionRequest(characterName, existingStem, updateContent) {
     if (!endpoint.url) {
         throw new Error('No base URL configured for the decision model (set it in the extension settings)');
     }
+    // Cap the stem in the prompt; the decision log keeps the full stem.
+    const stemForPrompt = truncateStemForPrompt(existingStem);
     if (endpoint.mode === 'chat') {
         const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
             ? settings.decisionMaxTokens : 512;
         const body = {
-            messages: buildDecisionMessages(characterName, existingStem, updateContent),
+            messages: buildDecisionMessages(characterName, stemForPrompt, updateContent),
             max_tokens: maxTokens,
         };
         const model = getDecisionConnection().model;
@@ -1359,7 +1406,7 @@ async function sendDecisionRequest(characterName, existingStem, updateContent) {
         return { mode: 'chat', url: endpoint.url, raw: String(content), confirmed: parseDecisionAnswer(content) };
     }
 
-    const body = buildDecisionsPayload(endpoint.mode, characterName, existingStem, updateContent);
+    const body = buildDecisionsPayload(endpoint.mode, characterName, stemForPrompt, updateContent);
     const json = await postDecisionRequest(endpoint.url, body);
     return { mode: endpoint.mode, url: endpoint.url, ...parseDecisionsResponse(json) };
 }
@@ -1389,7 +1436,7 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
     try {
         const result = await sendDecisionRequest(characterName, existingStem, updateContent);
         console.log(`[${MODULE_NAME}] Decision model (${result.mode}) for '${characterName}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 120)})`);
-        recordDecisionLog({ ...logEntry, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed });
+        recordDecisionLog({ ...logEntry, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, nouls: result.nouls ?? null, confirmed: result.confirmed });
         return result.confirmed;
     } catch (error) {
         const message = formatDecisionError(error);
@@ -1452,6 +1499,7 @@ async function testDecisionModel() {
             url: result.url,
             raw: result.raw,
             noul: result.noul ?? null,
+            nouls: result.nouls ?? null,
             confirmed: result.confirmed,
         });
         if (typeof toastr !== 'undefined') {
@@ -1467,7 +1515,7 @@ async function testDecisionModel() {
             '',
             { wide: true, large: true, okButton: 'Close' }
         );
-        return { ok: true, ...connectionInfo, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, confirmed: result.confirmed };
+        return { ok: true, ...connectionInfo, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, nouls: result.nouls ?? null, confirmed: result.confirmed };
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
@@ -1756,7 +1804,7 @@ function renderDecisionLogRows(entries) {
         <b>${escapeHtml(entry.characterName || '')}</b>
         <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
     </div>
-    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}</div>
+    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${key} ${value === null ? 'n/a' : value}`).join(' · ')}` : ''}</div>
     ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
     <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
     <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
@@ -2539,6 +2587,7 @@ if (typeof globalThis !== 'undefined') {
         resolveDecisionEndpoint,
         buildDecisionMessages,
         buildDecisionsPayload,
+        truncateStemForPrompt,
         parseDecisionAnswer,
         parseDecisionsResponse,
         postDecisionRequest,

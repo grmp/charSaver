@@ -114,7 +114,7 @@
                             <input id="char_saver_use_decision_model" type="checkbox">
                             <span>Review updates with a decision model</span>
                         </label>
-                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant extension of the existing character. Errors or a missing connection leave the entry deactivated.</small>
+                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). Errors or a missing connection leave the entry deactivated.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
@@ -124,7 +124,7 @@
                     <div class="marginBot5">
                         <label for="char_saver_decision_model">Model</label>
                         <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest" spellcheck="false">
-                        <small>Model name as expected by the provider, e.g. jev-latest.</small>
+                        <small>Model name as expected by the provider. Pin a version (e.g. typesafe/jev-1.13) for reproducible decisions; aliases like jev-latest may change.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_api_key">API key</label>
@@ -144,7 +144,7 @@
                     <div class="marginBot5">
                         <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
                         <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
-                        <small>Minimum probability (0..1) for the "noul" answer to confirm an update as a relevant extension.</small>
+                        <small>Minimum probability (0..1) per question — an update is confirmed only if every question reaches it. Calibrate on your own data via the decision log; 0.5 is a neutral starting point.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_max_tokens">Max tokens</label>
