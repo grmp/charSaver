@@ -1770,6 +1770,35 @@ test('history entries carry the capture timestamp and render it, not the window-
     assert.ok(legacy.includes('unknown'));
 });
 
+test('recent entries saved before timestamps were stored are backfilled once at load', () => {
+    const before = Date.now();
+    const env = setup({ recentEntries: [
+        { worldName: 'Test', uid: 1, kind: 'update', characterName: 'Old', comment: 'Update Old #1', preview: '', disabled: true },
+        { worldName: 'Test', uid: 2, kind: 'character', characterName: 'Older', comment: 'Character: Older', preview: '' },
+    ] });
+    const after = Date.now();
+    const saved = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved.length, 2);
+    for (const entry of saved) {
+        assert.equal(typeof entry.timestamp, 'number');
+        assert.ok(entry.timestamp >= before && entry.timestamp <= after);
+    }
+    // the history renders the backfilled date, not 'unknown'
+    const html = env.api.renderRecentEntriesRows(env.api.getRecentEntries());
+    assert.ok(!html.includes('unknown'));
+    assert.ok(html.includes(new Date(saved[0].timestamp).toLocaleString()));
+
+    // new captures keep their exact capture time and are not re-backfilled
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Desc.</npc>') });
+    return env.api.processMessage(0).then(() => {
+        const fresh = env.context.extension_settings.characterSaver.recentEntries[0];
+        assert.equal(fresh.characterName, 'Alice');
+        assert.equal(typeof fresh.timestamp, 'number');
+        assert.ok(fresh.timestamp >= after);
+        assert.equal(env.context.extension_settings.characterSaver.recentEntries[1].timestamp, saved[1].timestamp);
+    });
+});
+
 test('decision log records requests with sent data, raw answer and outcome', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },

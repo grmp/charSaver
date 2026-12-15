@@ -152,6 +152,17 @@ function loadSettings() {
                 saveSettings();
             }
         }
+        // Backfill capture timestamps for recent entries saved before they were
+        // stored. Persisted once, so the displayed date stays stable afterwards
+        // instead of changing with every history window.
+        if (Array.isArray(settings.recentEntries)) {
+            const missing = settings.recentEntries.filter(e => e && !Number.isFinite(Number(e.timestamp)));
+            if (missing.length) {
+                const now = Date.now();
+                for (const entry of missing) entry.timestamp = now;
+                saveSettings();
+            }
+        }
         console.log(`[${MODULE_NAME}] Settings loaded`, redactSettingsForLog());
     } else {
         settings = { ...defaultSettings };
