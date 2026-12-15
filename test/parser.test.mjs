@@ -1840,3 +1840,107 @@ test('a failed update save warns via toast and keeps the block', async () => {
     assert.equal(warnings.length, 1);
     assert.match(warnings[0][0], /Could not save 1 update block/);
 });
+
+// --- Stage 1: ask timing, decline memory, decision timeout, name collisions -
+
+test('the lorebook ask happens only for messages with blocks, at most once', async () => {
+    const env = setup();
+    env.context.chat_metadata = {};
+    env.context.POPUP_TYPE = { CONFIRM: 1 };
+    let popups = 0;
+    env.context.callGenericPopup = async () => { popups++; return false; }; // decline
+    const notes = [];
+    env.context.toastr = { warning() {}, success() {}, info: (...args) => notes.push(args) };
+
+    // No blocks: no popup at all, even without a configured lorebook.
+    env.context.chat.push({ mes: 'Just a normal reply.' });
+    await env.handlers.message(0);
+    assert.equal(popups, 0);
+
+    // Blocks of both kinds: exactly one popup, which is declined.
+    const message = wrap('<npc name="Alice">Creation</npc>') + '\n' + wrap('<npc_update name="Alice">Grows</npc_update>', true);
+    env.context.chat.push({ mes: message });
+    await env.handlers.message(1);
+    assert.equal(popups, 1);
+    assert.equal(env.context.chat[1].mes, message);
+    assert.ok(notes.some(([text]) => /No lorebook set/.test(text)));
+
+    // The decline is remembered: later messages do not ask again.
+    env.context.chat.push({ mes: wrap('<npc name="Bob">Later</npc>') });
+    await env.handlers.message(2);
+    assert.equal(popups, 1);
+    assert.equal(env.context.chat[2].mes, wrap('<npc name="Bob">Later</npc>'));
+    assert.equal(env.context.chat_metadata.characterSaverLorebookDeclined, true);
+
+    // Selecting a lorebook clears the decline and re-enables saving.
+    env.api.setConfiguredLorebookName('Test');
+    assert.equal('characterSaverLorebookDeclined' in env.context.chat_metadata, false);
+    await env.handlers.message(2);
+    assert.equal(popups, 1);
+    assert.ok(Object.values(env.world.entries).some(e => e.comment === 'Character: Bob'));
+    assert.equal(env.context.chat[2].mes, '');
+});
+
+test('decision requests time out and leave the update deactivated', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.AbortController = class {
+        constructor() { this.signal = { aborted: false }; }
+        abort() { this.signal.aborted = true; }
+    };
+    env.context.setTimeout = fn => { fn(); return 1; };
+    env.context.clearTimeout = () => {};
+    env.context.fetch = async (url, options) => {
+        if (options?.signal?.aborted) {
+            const error = new Error('The operation was aborted');
+            error.name = 'AbortError';
+            throw error;
+        }
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) };
+    };
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Slow.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(entry.disable, true);
+    const log = env.context.extension_settings.characterSaver.decisionLog;
+    assert.match(log[0].error, /timed out after 30s/);
+    assert.equal(log[0].confirmed, false);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('the decision timeout setting renders and clamps to 5..300 seconds', async () => {
+    const env = setup();
+    await vm.runInContext('renderSettings()', env.context);
+    const input = env.element('char_saver_decision_timeout');
+    assert.equal(input.value, 30);
+    input.value = '500';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 300);
+    input.value = '1';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 5);
+    input.value = '20';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 20);
+});
+
+test('auto-created lorebook names avoid same-minute collisions', async () => {
+    const env = setup();
+    env.context.chat_metadata = {};
+    env.context.POPUP_TYPE = { CONFIRM: 1 };
+    env.context.callGenericPopup = async () => true;
+    const now = new Date();
+    // The generated name runs through sanitizeWorldName: ":" becomes a space.
+    const time = now.toTimeString().slice(0, 5).replace(':', ' ');
+    const base = `Hero Chat Lorebook ${now.toISOString().slice(0, 10)} ${time}`;
+    env.worlds[base] = { entries: {} };
+    env.context.world_names.push(base);
+
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Creation</npc>') });
+    await env.api.processMessage(0);
+
+    const created = env.context.world_names.find(name => name !== 'Test' && name !== base);
+    assert.equal(created, `${base} 2`);
+    assert.equal(env.context.chat_metadata.characterSaverWorld, created);
+    assert.equal(env.worlds[created].entries[0].key[0], 'Alice');
+    assert.equal(env.context.chat[0].mes, '');
+});

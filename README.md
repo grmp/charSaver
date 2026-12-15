@@ -207,7 +207,7 @@ Always visible at the top:
 **Lorebook** section:
 
 - **Setting applies to**: Chooses whether the lorebook selection applies to the current chat (default) or to all chats of the current character card. Cards with the same display name have independent settings. Older name-based settings are migrated only when the name identifies a single card; ambiguous choices must be selected again.
-- **Selected lorebook**: Selects the lorebook where characters are saved and attaches it as the active chat lorebook so SillyTavern can use its entries in prompts. Existing native chat lorebook assignments remain usable. Character-scoped selections are attached when opening each chat of that card. With "(not set)" the extension asks before creating a new lorebook.
+- **Selected lorebook**: Selects the lorebook where characters are saved and attaches it as the active chat lorebook so SillyTavern can use its entries in prompts. Existing native chat lorebook assignments remain usable. Character-scoped selections are attached when opening each chat of that card. With "(not set)" the extension asks before creating a new lorebook — but only when a message actually contains delimiter blocks, and at most once per message. Declining is remembered for the chat (blocks then stay in the messages); selecting a lorebook clears the decline.
 - **Create new lorebook**: Creates a new lorebook and selects it for the current scope (type a name and press Enter). Lorebook names must not contain ":"; colons are replaced automatically. If the chat, character, scope, or selection changes during creation, the new empty book is removed instead of replacing the new target's selection. A book edited in the meantime is preserved, and a warning identifies books that could not be cleaned up. Rejected creations do not change the current selection.
 
 **Character Creation** section:
@@ -231,6 +231,7 @@ Always visible at the top:
 - **API mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models like Jev on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The question sent is a `noul` ("Is the proposed update a relevant extension of the existing character?") with the character stem + proposed update as `state`; the answer's `noul` probability confirms the update
 - **Activation threshold (noul)**: Minimum `noul` probability (0..1) to confirm an update as relevant (default: 0.5)
 - **Max tokens**: Maximum tokens for chat-mode decision requests (default: 512)
+- **Request timeout (seconds)**: Aborts a pending decision request after this many seconds (default: 30, range 5–300). A timed-out update stays deactivated, like other errors
 - **Test decision model**: Sends a sample relevance question ("is this update a relevant extension of the character?") through the decision connection and shows the connection (base URL, model, key status), mode, endpoint, the raw LLM answer plus the parsed YES/NO (or noul). On failure the full error chain (e.g. `Not Found`) and a configuration hint are shown
 
 **How it works** section: short summary of the processing flow (character creation, updates, block removal, decision-model gating).
@@ -245,7 +246,7 @@ Always visible at the top:
 
 ### No lorebook active warning
 
-The extension will automatically create a lorebook for your chat if one doesn't exist. The new lorebook will be named "{Character Name} Chat Lorebook YYYY-MM-DD HH:MM".
+The extension will automatically create a lorebook for your chat if one doesn't exist. The new lorebook will be named "{Character Name} Chat Lorebook YYYY-MM-DD HH:MM"; if that name is already taken (for example by a book created in the same minute), a numeric suffix (" 2", " 3", ...) is appended.
 
 ### Characters not being detected
 

@@ -152,6 +152,11 @@
                         <small>Token limit for the decision model's answer.</small>
                     </div>
                     <div class="marginBot5">
+                        <label for="char_saver_decision_timeout">Request timeout (seconds)</label>
+                        <input id="char_saver_decision_timeout" class="text_pole" type="number" min="5" max="300" step="5">
+                        <small>Abort a decision request after this many seconds. A timed-out update stays deactivated, like other errors.</small>
+                    </div>
+                    <div class="marginBot5">
                         <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
                             <i class="fa-solid fa-vial"></i>
                             <span>Test decision model</span>

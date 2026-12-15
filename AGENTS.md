@@ -57,7 +57,9 @@ aus der angezeigten Nachricht.
   - Alte `decisionProfileId`-Einstellung wird beim Laden migriert (Base-URL + Model; Key nicht lesbar).
   Update-Einträge werden bei aktivem Decision Model mit `disable: true` gespeichert und nur bei
   Bestätigung aktiviert (Feld `disable` ist der Kill-Switch in `world-info.js`); der Stem wird vor
-  dem Schreiben des Updates erfasst. Testmöglichkeit: Button „Test decision model" bzw.
+  dem Schreiben des Updates erfasst. Decision-Requests laufen mit konfigurierbarem Timeout
+  (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController); Abbruch zählt wie
+  Fehler als „nicht bestätigt". Testmöglichkeit: Button „Test decision model" bzw.
   `CharacterSaver.testDecisionModel()`.
 - **Recent Entries / History:** Jeder erfolgreiche Save wird in `settings.recentEntries`
   (max. 50, neuste zuerst) protokolliert. Der Button „History" öffnet die History in einem
@@ -73,6 +75,15 @@ aus der angezeigten Nachricht.
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<datei>`
   (Scope `character`, namensbasierte Legacy-Einträge nur bei eindeutiger Zuordnung migriert).
   Die native `world_info`-Metadaten-Zuweisung bleibt kompatibel und wird mit synchronisiert.
+  Ohne konfiguriertes Lorebook fragt die Extension nur, wenn die Nachricht tatsächlich Blöcke
+  enthält, und nur einmal pro Nachricht (`resolveWorldNameForContent` im Event-Handler); eine
+  Ablehnung wird pro Chat gemerkt (`chat_metadata.characterSaverLorebookDeclined`) und durch
+  Auswahl eines Lorebooks zurückgesetzt. Auto-Namen hängen bei Kollision (gleiche Minute,
+  case-insensitive) einen numerischen Suffix an statt zu scheitern.
+- **Delimiter-Validierung:** Leere Delimiter werden bei der Erkennung ignoriert
+  (`hasDelimiterPair`); identische oder überlappende Erstellungs-/Update-Delimiter werden in
+  der Settings-UI als Warnung angezeigt (`validateDelimiterSettings`/`refreshDelimiterWarning`).
+  Fehlgeschlagene Saves zeigen einen toastr-Warnhinweis (Blöcke bleiben zur Wiederholung stehen).
 - **Lorebook-Namen** dürfen kein `:` enthalten (`sanitizeWorldName`). Auto-erstellte Bücher
   heißen `{Character} Chat Lorebook YYYY-MM-DD HH:MM`. Rollback löscht nur neu erstellte, leere
   Bücher bei Zielwechsel; extern editierte Bücher bleiben mit Warnung erhalten.

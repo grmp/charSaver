@@ -34,6 +34,7 @@ const CONTROL_IDS = [
     'char_saver_decision_api_mode',
     'char_saver_decision_noul_threshold',
     'char_saver_decision_max_tokens',
+    'char_saver_decision_timeout',
     'char_saver_test_decision_model',
 ];
 

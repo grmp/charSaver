@@ -41,6 +41,10 @@ const defaultSettings = {
     // count as confirmation.
     decisionNoulThreshold: 0.5,
 
+    // Seconds before a pending decision request is aborted. A timed-out
+    // request counts as "not confirmed", like other errors.
+    decisionTimeoutSeconds: 30,
+
     // Log of the most recently captured entries (shown via the menu entry)
     recentEntries: [],
 
@@ -331,6 +335,11 @@ async function renderSettings() {
                         <small>Token limit for the decision model's answer.</small>
                     </div>
                     <div class="marginBot5">
+                        <label for="char_saver_decision_timeout">Request timeout (seconds)</label>
+                        <input id="char_saver_decision_timeout" class="text_pole" type="number" min="5" max="300" step="5">
+                        <small>Abort a decision request after this many seconds. A timed-out update stays deactivated, like other errors.</small>
+                    </div>
+                    <div class="marginBot5">
                         <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
                             <i class="fa-solid fa-vial"></i>
                             <span>Test decision model</span>
@@ -376,6 +385,7 @@ async function renderSettings() {
     const decisionApiModeInput = document.getElementById('char_saver_decision_api_mode');
     const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
+    const decisionTimeoutInput = document.getElementById('char_saver_decision_timeout');
     const testDecisionButton = document.getElementById('char_saver_test_decision_model');
     const decisionLogButton = document.getElementById('char_saver_decision_log_button');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
@@ -519,6 +529,14 @@ async function renderSettings() {
         });
     }
 
+    if (decisionTimeoutInput) {
+        decisionTimeoutInput.value = settings.decisionTimeoutSeconds;
+        decisionTimeoutInput.addEventListener('input', () => {
+            settings.decisionTimeoutSeconds = decisionTimeoutSeconds(Number(decisionTimeoutInput.value));
+            saveSettings();
+        });
+    }
+
     if (testDecisionButton) {
         testDecisionButton.addEventListener('click', () => {
             testDecisionModel();
@@ -543,6 +561,10 @@ async function renderSettings() {
 }
 
 const PAUSE_METADATA_KEY = 'characterSaverPaused';
+// Remembers per chat that the user declined the automatic lorebook creation,
+// so the ask does not repeat on every incoming message. Selecting a lorebook
+// clears it.
+const LOREBOOK_DECLINED_METADATA_KEY = 'characterSaverLorebookDeclined';
 let pauseGeneration = 0;
 let chatGeneration = 0;
 
@@ -972,6 +994,24 @@ function createLorebookSelectionContext() {
 }
 
 /**
+ * Returns whether the user declined the automatic lorebook creation for the
+ * current chat.
+ */
+function isLorebookAskDeclined() {
+    return chat_metadata?.[LOREBOOK_DECLINED_METADATA_KEY] === true;
+}
+
+/**
+ * Remembers a declined lorebook creation for the current chat.
+ */
+function declineLorebookAsk() {
+    if (!chat_metadata) return;
+    chat_metadata[LOREBOOK_DECLINED_METADATA_KEY] = true;
+    saveMetadata();
+    console.log(`[${MODULE_NAME}] Lorebook creation declined for this chat`);
+}
+
+/**
  * Stores the lorebook name for the current chat or character.
  */
 function setConfiguredLorebookName(worldName) {
@@ -990,8 +1030,12 @@ function setConfiguredLorebookName(worldName) {
         if (worldName) chat_metadata[CHAR_SAVER_WORLD_METADATA_KEY] = worldName;
         else delete chat_metadata[CHAR_SAVER_WORLD_METADATA_KEY];
     }
+    // Selecting a lorebook re-enables automatic creation after a decline.
+    const declinedCleared = !!worldName && !!chat_metadata
+        && Object.hasOwn(chat_metadata, LOREBOOK_DECLINED_METADATA_KEY);
+    if (declinedCleared) delete chat_metadata[LOREBOOK_DECLINED_METADATA_KEY];
     const nativeChanged = syncChatLorebook(worldName);
-    if (scope === 'chat' || nativeChanged) saveMetadata();
+    if (scope === 'chat' || nativeChanged || declinedCleared) saveMetadata();
 }
 
 /**
@@ -1172,6 +1216,15 @@ function getDecisionConnection() {
 }
 
 /**
+ * Clamps a decision request timeout to whole seconds within 5..300; invalid
+ * values fall back to the 30s default.
+ */
+function decisionTimeoutSeconds(value) {
+    if (!Number.isSafeInteger(value)) return 30;
+    return Math.min(300, Math.max(5, value));
+}
+
+/**
  * Resolves how and where the decision request is sent, based on the decision
  * connection's base URL:
  * - base URL ending in /systemone or /decisions (auto): that endpoint directly,
@@ -1277,26 +1330,45 @@ function parseDecisionsResponse(json) {
 
 /**
  * POSTs a JSON body to the decision endpoint and returns the parsed JSON.
- * Throws an Error with the provider's message (plus status) on failure.
+ * The request is aborted after the configured timeout; a timeout throws an
+ * Error naming the timeout (the caller treats it like any other error).
  */
 async function postDecisionRequest(url, body) {
     const { apiKey } = getDecisionConnection();
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-    });
-    const json = await response.json().catch(() => null);
-    if (!response.ok || json?.error) {
-        const message = String(json?.error?.message || `HTTP ${response.status}`);
-        const authHint = (response.status === 401 || response.status === 403)
-            ? ' (check the API key in the decision connection)'
-            : '';
-        throw new Error(`${message}${authHint}`);
+    const timeoutSeconds = decisionTimeoutSeconds(settings.decisionTimeoutSeconds);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && typeof setTimeout === 'function'
+        ? setTimeout(() => controller.abort(), timeoutSeconds * 1000)
+        : null;
+    try {
+        const response = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: controller?.signal,
+        });
+        const json = await response.json().catch(() => null);
+        if (controller?.signal?.aborted) {
+            throw new Error(`Decision request timed out after ${timeoutSeconds}s (${url})`);
+        }
+        if (!response.ok || json?.error) {
+            const message = String(json?.error?.message || `HTTP ${response.status}`);
+            const authHint = (response.status === 401 || response.status === 403)
+                ? ' (check the API key in the decision connection)'
+                : '';
+            throw new Error(`${message}${authHint}`);
+        }
+        return json;
+    } catch (error) {
+        if (error?.name === 'AbortError') {
+            throw new Error(`Decision request timed out after ${timeoutSeconds}s (${url})`);
+        }
+        throw error;
+    } finally {
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
     }
-    return json;
 }
 
 /**
@@ -1773,6 +1845,13 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
         return configuredWorldName;
     }
 
+    // A declined creation is remembered per chat; do not ask again on every
+    // message. Selecting a lorebook in the settings clears the decline.
+    if (isLorebookAskDeclined()) {
+        console.log(`[${MODULE_NAME}] Lorebook creation declined for this chat, not asking again`);
+        return null;
+    }
+
     const selection = createLorebookSelectionContext();
 
     // No lorebook configured - ask user if they want to create one
@@ -1788,7 +1867,14 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     if (!processing.canProcess() || !selection.isCurrent()) return null;
 
     if (!confirm) {
-        console.log(`[${MODULE_NAME}] User cancelled lorebook creation`);
+        declineLorebookAsk();
+        if (typeof toastr !== 'undefined') {
+            toastr.info(
+                'No lorebook set. Character blocks stay in the messages; select a lorebook in the extension settings to enable saving.',
+                MODULE_NAME,
+                { timeOut: 8000, preventDuplicates: true }
+            );
+        }
         return null;
     }
 
@@ -1798,17 +1884,35 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     const now = new Date();
     const dateStr = now.toISOString().slice(0, 10);
     const timeStr = now.toTimeString().slice(0, 5); // HH:MM
-    const newWorldName = sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
-    if (!newWorldName) {
+    const baseName = sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
+    if (!baseName) {
         console.error(`[${MODULE_NAME}] Could not build a valid lorebook name`);
         return null;
     }
 
+    // A book created in the same minute (or a case-insensitive collision)
+    // gets a numeric suffix instead of failing the whole save.
+    const candidates = [baseName];
+    for (let attempt = 2; attempt <= 5; attempt++) {
+        candidates.push(`${baseName} ${attempt}`);
+    }
+    const taken = candidate => world_names.some(existing => existing.toLowerCase() === candidate.toLowerCase());
+
     try {
-        const created = await createAndSelectLorebook(newWorldName, selection);
-        // A completed creation stays selected when paused, while entry writes
-        // and delimiter cleanup remain cancelled by the processing context.
-        return processing.canProcess() ? created : null;
+        for (const candidate of candidates) {
+            if (taken(candidate)) continue;
+            const created = await createAndSelectLorebook(candidate, selection);
+            if (created) {
+                // A completed creation stays selected when paused, while entry
+                // writes and delimiter cleanup remain cancelled by the
+                // processing context.
+                return processing.canProcess() ? created : null;
+            }
+            // A refused creation cannot be retried once the target changed.
+            if (!selection.isCurrent()) break;
+        }
+        console.warn(`[${MODULE_NAME}] Could not create a lorebook (no free name)`);
+        return null;
     } catch (error) {
         console.error(`[${MODULE_NAME}] Failed to create World Info:`, error);
         return null;
@@ -2106,9 +2210,23 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
 }
 
 /**
+ * Resolves the lorebook for one message, but only asks for a new one when the
+ * message actually contains delimiter blocks. The world is resolved once for
+ * both processing paths, so a declined creation asks at most once per message.
+ */
+async function resolveWorldNameForContent(messageContent, processing) {
+    if (!processing.canProcess()) return { hadBlocks: false, worldName: null };
+    const hadBlocks = detectCharacterBlocks(messageContent).length > 0
+        || detectUpdateBlocks(messageContent).length > 0;
+    if (!hadBlocks) return { hadBlocks: false, worldName: null };
+    const worldName = await getOrCreateWorldInfoName(processing);
+    return { hadBlocks: true, worldName: worldName || null };
+}
+
+/**
  * Processes a newly received message for character introductions
  */
-async function processMessage(messageId, processing = createProcessingContext()) {
+async function processMessage(messageId, processing = createProcessingContext(), worldName = undefined) {
     try {
         if (!processing.canProcess()) {
             console.log(`[${MODULE_NAME}] Paused for this chat, skipping message processing`);
@@ -2127,18 +2245,19 @@ async function processMessage(messageId, processing = createProcessingContext())
             return;
         }
 
-        const worldName = await getOrCreateWorldInfoName(processing);
-
-        if (!processing.canProcess()) return;
-
-        if (!worldName) {
-            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
+        const characterBlocks = detectCharacterBlocks(messageContent);
+        if (characterBlocks.length === 0) {
             return;
         }
 
-        const characterBlocks = detectCharacterBlocks(messageContent);
+        // The event path resolves the lorebook once for the whole message;
+        // standalone calls resolve it themselves as before.
+        const targetWorld = worldName !== undefined ? worldName : await getOrCreateWorldInfoName(processing);
 
-        if (characterBlocks.length === 0) {
+        if (!processing.canProcess()) return;
+
+        if (!targetWorld) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
             return;
         }
 
@@ -2154,7 +2273,7 @@ async function processMessage(messageId, processing = createProcessingContext())
 
             if (characterData) {
                 const success = await createLorebookEntry(
-                    worldName,
+                    targetWorld,
                     characterData.name,
                     characterData.description,
                     processing
@@ -2245,7 +2364,7 @@ function splitUpdateBlock(block) {
 /**
  * Processes a newly received message for character progression updates
  */
-async function processUpdates(messageId, processing = createProcessingContext()) {
+async function processUpdates(messageId, processing = createProcessingContext(), worldName = undefined) {
     try {
         if (!processing.canProcess()) {
             console.log(`[${MODULE_NAME}] Paused for this chat, skipping update processing`);
@@ -2264,18 +2383,20 @@ async function processUpdates(messageId, processing = createProcessingContext())
             return;
         }
 
-        const worldName = await getOrCreateWorldInfoName(processing);
-
-        if (!processing.canProcess()) return;
-
-        if (!worldName) {
-            console.warn(`[${MODULE_NAME}] Could not get or create World Info for updates`);
-            return;
-        }
-
         const updateBlocks = detectUpdateBlocks(messageContent);
 
         if (updateBlocks.length === 0) {
+            return;
+        }
+
+        // The event path resolves the lorebook once for the whole message;
+        // standalone calls resolve it themselves as before.
+        const targetWorld = worldName !== undefined ? worldName : await getOrCreateWorldInfoName(processing);
+
+        if (!processing.canProcess()) return;
+
+        if (!targetWorld) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info for updates`);
             return;
         }
 
@@ -2293,7 +2414,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
                 const updateData = parseUpdateBlock(part);
 
                 const success = processing.canProcess() && updateData && await createOrUpdateLorebookEntry(
-                    worldName,
+                    targetWorld,
                     updateData.name,
                     updateData.content,
                     processing
@@ -2356,19 +2477,27 @@ async function processUpdates(messageId, processing = createProcessingContext())
 // Set up event listener
 eventSource.on(event_types.MESSAGE_RECEIVED, async (chatId, type) => {
     console.log(`[${MODULE_NAME}] MESSAGE_RECEIVED event: chatId=${chatId}, type=${type}`);
-    if (chatId >= 0 && chat[chatId] && !chat[chatId].is_user) {
-        if (processingMessageIds.has(chatId)) {
-            console.log(`[${MODULE_NAME}] Message ${chatId} already being processed, skipping duplicate event`);
+    const message = chatId >= 0 ? chat[chatId] : null;
+    if (!message || message.is_user || message.is_system || !message.mes) return;
+    if (processingMessageIds.has(chatId)) {
+        console.log(`[${MODULE_NAME}] Message ${chatId} already being processed, skipping duplicate event`);
+        return;
+    }
+    processingMessageIds.add(chatId);
+    try {
+        const processing = createProcessingContext();
+        // Resolve the lorebook only when the message actually contains
+        // blocks, and only once for both processing paths.
+        const { hadBlocks, worldName } = await resolveWorldNameForContent(message.mes, processing);
+        if (!hadBlocks) return;
+        if (!worldName) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
             return;
         }
-        processingMessageIds.add(chatId);
-        try {
-            const processing = createProcessingContext();
-            await processMessage(chatId, processing);       // Character creation (removes blocks)
-            await processUpdates(chatId, processing);        // Character updates (removes blocks)
-        } finally {
-            processingMessageIds.delete(chatId);
-        }
+        await processMessage(chatId, processing, worldName);     // Character creation (removes blocks)
+        await processUpdates(chatId, processing, worldName);     // Character updates (removes blocks)
+    } finally {
+        processingMessageIds.delete(chatId);
     }
 });
 
@@ -2395,6 +2524,7 @@ if (typeof globalThis !== 'undefined') {
         refreshLorebookSelect,
         createOrUpdateLorebookEntry,
         processUpdates,
+        resolveWorldNameForContent,
         normalizeForDuplicateCheck,
         isDuplicateContent,
         isDuplicateUpdate,
