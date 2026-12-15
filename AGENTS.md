@@ -1,130 +1,129 @@
 # AGENTS.md – Character Saver (SillyTavern Extension)
 
-## Ziel
+## Goal
 
-Character Saver ist eine Third-Party-Extension für SillyTavern. Sie erkennt in KI-Antworten
-markierte Blöcke für **neue NPCs** und **NPC-Updates**, legt dafür automatisch Einträge im
-Chat-Lorebook (World Info) an bzw. hängt Updates an und entfernt die Delimiter-Blöcke danach
-aus der angezeigten Nachricht.
+Character Saver is a third-party extension for SillyTavern. It detects marked blocks for **new NPCs**
+and **NPC updates** in AI responses, automatically creates entries for them in the chat lorebook
+(World Info) or appends updates, and then removes the delimiter blocks from the displayed message.
 
-## Grundarchitektur
+## Basic architecture
 
-- **Kein Build-Step, kein Framework.** Reines JavaScript, geladen über `manifest.json`
-  (`"js": "index.js"`). Einstiegspunkt ist `index.js` (~1300 Zeilen, alles in einer Datei).
-- **SillyTavern-Host-APIs** werden per ES-Import aus `../../../../script.js`,
-  `scripts/world-info.js`, `scripts/events.js`, `scripts/extensions.js`, `scripts/popup.js`
-  bezogen. In Tests werden diese Importe per Regex entfernt und durch VM-Stubs ersetzt.
-- **Event-getrieben:** `MESSAGE_RECEIVED` stößt `processMessage()` (Character Creation) und
-  `processUpdates()` (Updates) an. `APP_READY` / `CHAT_CHANGED` rendern bzw. aktualisieren
-  die Settings-UI und aktivieren das konfigurierte Lorebook.
-- **Zentrale Datenflüsse:**
-  1. `detectCharacterBlocks` / `detectUpdateBlocks` – Regex-Scan nach konfigurierbaren Delimitern.
-  2. `parseCharacterBlock` / `parseUpdateBlock` – Name + Inhalt extrahieren (XML-Tag-Attribute
-     haben Vorrang vor Legacy-Textformaten wie `Name: X` oder `**X**`).
-  3. `createLorebookEntry` / `createOrUpdateLorebookEntry` – Lorebook-Eintrag schreiben
-     (append an `Update for [Name]` oder nummerierte Einträge `Update [Name] #N`).
-  4. erfolgreich verarbeitete Blöcke aus `message.mes` entfernen, `saveChatConditional()`.
-- **Nebenläufigkeit:** Alle Schreibzugriffe auf ein Lorebook werden über `queueWorldWrite()`
-  pro Lorebook-Namen serialisiert (frische Daten via `structuredClone(await loadWorldInfo(...))`).
-  Der Decision-Request läuft außerhalb dieser Sperre (`createOrUpdateLorebookEntry`: Phase 1 schreibt
-  den evtl. deaktivierten Eintrag in der Queue, Phase 2 fragt das Modell, die Aktivierung geht via
-  `activateUpdateEntry` erneut durch die Queue mit frischen Daten). Im Append-Modus aktiviert eine
-  Bestätigung nur, wenn der eigene Chunk noch der letzte im geteilten Eintrag ist — der jüngste
-  Sibling-Entscheid gewinnt, wie im sequentiellen Ablauf.
-- **Pause-/Chat-Wechsel-Sicherheit:** `createProcessingContext()` kapselt `pauseGeneration` und
-  `chatGeneration`. Pausieren oder Chat-Wechsel invalidiert laufende Operationen; bereits laufende
-  Saves dürfen fertig werden, aber es werden keine neuen Blöcke entfernt. Unpausen reviveled
-  abgebrochene Arbeit nicht.
+- **No build step, no framework.** Pure JavaScript, loaded via `manifest.json`
+  (`"js": "index.js"`). Entry point is `index.js` (~1300 lines, everything in one file).
+- **SillyTavern host APIs** are imported as ES modules from `../../../../script.js`,
+  `scripts/world-info.js`, `scripts/events.js`, `scripts/extensions.js`, `scripts/popup.js`.
+  In tests these imports are stripped via regex and replaced with VM stubs.
+- **Event-driven:** `MESSAGE_RECEIVED` triggers `processMessage()` (character creation) and
+  `processUpdates()` (updates). `APP_READY` / `CHAT_CHANGED` render or update
+  the settings UI and activate the configured lorebook.
+- **Central data flows:**
+  1. `detectCharacterBlocks` / `detectUpdateBlocks` – regex scan for configurable delimiters.
+  2. `parseCharacterBlock` / `parseUpdateBlock` – extract name + content (XML tag attributes
+     take precedence over legacy text formats like `Name: X` or `**X**`).
+  3. `createLorebookEntry` / `createOrUpdateLorebookEntry` – write the lorebook entry
+     (append to `Update for [Name]` or numbered entries `Update [Name] #N`).
+  4. remove successfully processed blocks from `message.mes`, `saveChatConditional()`.
+- **Concurrency:** all writes to a lorebook are serialized per lorebook name via
+  `queueWorldWrite()` (fresh data via `structuredClone(await loadWorldInfo(...))`).
+  The decision request runs outside this lock (`createOrUpdateLorebookEntry`: phase 1 writes
+  the possibly deactivated entry in the queue, phase 2 asks the model, activation goes through
+  `activateUpdateEntry` back into the queue with fresh data). In append mode, a confirmation
+  only activates if its own chunk is still the last one in the shared entry — the newest
+  sibling decision wins, as in the sequential flow.
+- **Pause / chat-switch safety:** `createProcessingContext()` wraps `pauseGeneration` and
+  `chatGeneration`. Pausing or switching chats invalidates pending operations; saves already
+  running may finish, but no new blocks are removed. Unpausing does not revive aborted work.
 
-## Prinzipien
+## Principles
 
-- **Delimiter bestimmen Semantik:** Die äußeren Delimiter entscheiden, ob ein Block eine
-  Character-Erstellung oder ein Update ist – unabhängig vom verwendeten NPC-Tag innen.
-- **Robustes Parsen, konservatives Aufräumen:** XML-Inhalte (inkl. Tags, Attribute, interne
-  Formatierung) werden 1:1 gespeichert. Mehrere sibling `<npc_update>`-Elemente in einem Block
-  werden einzeln pro Charakter gespeichert; mehrdeutige/malformierte Gruppen bleiben samt
-  unspeichernter Elemente im Chat stehen (Retry-fähig).
-- **Fehler konservativ behandeln:** Fehlgeschlagene Saves ändern weder Lorebook noch Nachricht;
-  nur erfolgreich gespeicherte Blöcke werden entfernt. "All NPC" wird als geteilter
-  Constant-Eintrag (order 98, vectorized aus) gepflegt.
-- **Duplikatprüfung vor dem Speichern:** `isDuplicateContent` / `isDuplicateUpdate`
-  vergleichen whitespace-normalisierte Inhalte; wortgleiche Einträge werden nicht erneut
-  gespeichert, ihr Block gilt aber als verarbeitet (Inhalt ist ja bereits persistiert).
-- **Decision Model — eigene Connection, keine ST-Abhängigkeit:** `settings.decisionConnection`
-  (`baseUrl`, `model`, `apiKey` in den Extension-Settings gespeichert; Key als `Authorization: Bearer`).
-  Keine SillyTavern-Connection-Profile, kein Secret-Store (`findSecret` braucht `allowKeysExposure`),
-  kein `ConnectionManagerRequestService`. Zwei Modi (`settings.decisionApiMode`, default `auto`):
-  - `chat`: POST `{baseUrl}/chat/completions` mit OpenAI-Messages; nur explizites YES aktiviert.
+- **Delimiters determine semantics:** the outer delimiters decide whether a block is a
+  character creation or an update – regardless of the NPC tag used inside.
+- **Robust parsing, conservative cleanup:** XML content (incl. tags, attributes, internal
+  formatting) is stored 1:1. Multiple sibling `<npc_update>` elements in one block are
+  stored individually per character; ambiguous/malformed groups remain in the chat together
+  with unsaved elements (retryable).
+- **Handle errors conservatively:** failed saves change neither lorebook nor message;
+  only successfully saved blocks are removed. "All NPC" is maintained as a shared
+  constant entry (order 98, vectorized off).
+- **Duplicate check before saving:** `isDuplicateContent` / `isDuplicateUpdate`
+  compare whitespace-normalized content; word-identical entries are not saved again, but their
+  block counts as processed (the content is already persisted).
+- **Decision model — own connection, no ST dependency:** `settings.decisionConnection`
+  (`baseUrl`, `model`, `apiKey` stored in the extension settings; key sent as `Authorization: Bearer`).
+  No SillyTavern connection profiles, no secret store (`findSecret` needs `allowKeysExposure`),
+  no `ConnectionManagerRequestService`. Two modes (`settings.decisionApiMode`, default `auto`):
+  - `chat`: POST `{baseUrl}/chat/completions` with OpenAI messages; only an explicit YES activates.
   - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One/Jev, NanoGPT)
-    mit `{model, questions:{on_character, adds_new_information}, state}` — zwei atomare
-    `noul`-Fragen (eine Judgment pro Frage, `instructions` referenzieren die State-Felder per
-    Backtick) mit `criteria:{true, false}` in **beiden** Modi; `state` ist bei `systemone` ein
-    Objekt (`character`/`existing_stem`/`proposed_update`), bei `decisions` (NanoGPT-Format) ein
-    String mit gleichnamigen Labels. Der Stem wird vor dem Senden auf `MAX_STEM_PROMPT_CHARS`
-    (4000, Tail mit Truncation-Marker) gekappt, das Decision-Log hält den vollen Stem. `auto`
-    erkennt am URL-Suffix `/decisions`/`/systemone`. Chat-Route würde `/chat/completions` anhängen
-    → 404. Antwort: alle `answers.<frage>.noul` >= `decisionNoulThreshold` (default 0.5)
-    bestätigen — reported `noul` ist das Minimum (Binding-Question), `nouls` die Einzelwerte.
-  - Alte `decisionProfileId`-Einstellung wird beim Laden migriert (Base-URL + Model; Key nicht lesbar).
-  Update-Einträge werden bei aktivem Decision Model mit `disable: true` gespeichert und nur bei
-  Bestätigung aktiviert (Feld `disable` ist der Kill-Switch in `world-info.js`); der Stem wird vor
-  dem Schreiben des Updates erfasst. Decision-Requests laufen mit konfigurierbarem Timeout
-  (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController); Abbruch zählt wie
-  Fehler als „nicht bestätigt". Testmöglichkeit: Button „Test decision model" bzw.
+    with `{model, questions:{on_character, adds_new_information}, state}` — two atomic
+    `noul` questions (one judgment per question, `instructions` reference the state fields via
+    backticks) with `criteria:{true, false}` in **both** modes; `state` is an object for
+    `systemone` (`character`/`existing_stem`/`proposed_update`), a string with identically
+    named labels for `decisions` (NanoGPT format). The stem is capped at `MAX_STEM_PROMPT_CHARS`
+    (4000, tail with truncation marker) before sending; the decision log keeps the full stem.
+    `auto` detects the URL suffix `/decisions`/`/systemone`. The chat route would append
+    `/chat/completions` → 404. Response: every `answers.<question>.noul` >=
+    `decisionNoulThreshold` (default 0.5) confirms — the reported `noul` is the minimum
+    (binding question), `nouls` the individual values.
+  - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).
+  Update entries are saved with `disable: true` while the decision model is active and only
+  activated on confirmation (the `disable` field is the kill switch in `world-info.js`); the stem
+  is captured before the update is written. Decision requests run with a configurable timeout
+  (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController); an abort counts as
+  "not confirmed", like any error. Test option: button "Test decision model" or
   `CharacterSaver.testDecisionModel()`.
-- **Recent Entries / History:** Jeder erfolgreiche Save wird in `settings.recentEntries`
-  (max. 50, neuste zuerst) protokolliert. Der Button „History" öffnet die History in einem
-  **eigenen Fenster** (`window.open` + `document.write`, Fallback: großes In-App-Popup bei
-  Popup-Blocker); dort kann pro Eintrag deaktiviert (`setRecentEntryDisabled`) bzw. gelöscht
-  (`deleteRecentEntry` via `deleteWorldInfoEntry`) werden.
-- **Decision-Log:** Jede Decision-Anfrage wird in `settings.decisionLog` (max. 50, neuste
-  zuerst) mitgeschrieben: Timestamp, kind (`update`/`test`), Charakter, gesendeter Stem + Update,
-  Modus/Endpoint, Roh-Antwort, noul, confirmed, error. Fenster via Button „Decision log" (mit
-  Clear-Button); `recordDecisionLog` in `askDecisionModel`/`testDecisionModel`.
-- **Konfiguration pro Chat oder pro Charakterkarte:** Lorebook-Auswahl via
-  `chat_metadata.characterSaverWorld` (Scope `chat`) oder
-  `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<datei>`
-  (Scope `character`, namensbasierte Legacy-Einträge nur bei eindeutiger Zuordnung migriert).
-  Die native `world_info`-Metadaten-Zuweisung bleibt kompatibel und wird mit synchronisiert.
-  Ohne konfiguriertes Lorebook fragt die Extension nur, wenn die Nachricht tatsächlich Blöcke
-  enthält, und nur einmal pro Nachricht (`resolveWorldNameForContent` im Event-Handler); eine
-  Ablehnung wird pro Chat gemerkt (`chat_metadata.characterSaverLorebookDeclined`) und durch
-  Auswahl eines Lorebooks zurückgesetzt. Auto-Namen hängen bei Kollision (gleiche Minute,
-  case-insensitive) einen numerischen Suffix an statt zu scheitern.
-- **Delimiter-Validierung:** Leere Delimiter werden bei der Erkennung ignoriert
-  (`hasDelimiterPair`); identische oder überlappende Erstellungs-/Update-Delimiter werden in
-  der Settings-UI als Warnung angezeigt (`validateDelimiterSettings`/`refreshDelimiterWarning`).
-  Fehlgeschlagene Saves zeigen einen toastr-Warnhinweis (Blöcke bleiben zur Wiederholung stehen).
-- **Lorebook-Namen** dürfen kein `:` enthalten (`sanitizeWorldName`). Auto-erstellte Bücher
-  heißen `{Character} Chat Lorebook YYYY-MM-DD HH:MM`. Rollback löscht nur neu erstellte, leere
-  Bücher bei Zielwechsel; extern editierte Bücher bleiben mit Warnung erhalten.
+- **Recent entries / history:** every successful save is logged in `settings.recentEntries`
+  (max. 50, newest first). The "History" button opens the history in a **separate window**
+  (`window.open` + `document.write`, fallback: large in-app popup on popup blocker); entries
+  can be deactivated (`setRecentEntryDisabled`) or deleted (`deleteRecentEntry` via
+  `deleteWorldInfoEntry`) there.
+- **Decision log:** every decision request is recorded in `settings.decisionLog` (max. 50,
+  newest first): timestamp, kind (`update`/`test`), character, sent stem + update,
+  mode/endpoint, raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button
+  (with clear button); `recordDecisionLog` in `askDecisionModel`/`testDecisionModel`.
+- **Configuration per chat or per character card:** lorebook selection via
+  `chat_metadata.characterSaverWorld` (scope `chat`) or
+  `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<file>`
+  (scope `character`; name-based legacy entries are only migrated when unambiguous).
+  The native `world_info` metadata assignment stays compatible and is kept in sync.
+  Without a configured lorebook the extension only asks when the message actually contains
+  blocks, and only once per message (`resolveWorldNameForContent` in the event handler); a
+  decline is remembered per chat (`chat_metadata.characterSaverLorebookDeclined`) and reset by
+  selecting a lorebook. Auto names append a numeric suffix on collision (same minute,
+  case-insensitive) instead of failing.
+- **Delimiter validation:** empty delimiters are ignored during detection
+  (`hasDelimiterPair`); identical or overlapping creation/update delimiters are shown as a
+  warning in the settings UI (`validateDelimiterSettings`/`refreshDelimiterWarning`).
+  Failed saves show a toastr warning (blocks remain for retry).
+- **Lorebook names** must not contain `:` (`sanitizeWorldName`). Auto-created books are named
+  `{Character} Chat Lorebook YYYY-MM-DD HH:MM`. Rollback deletes only newly created, empty
+  books on target change; externally edited books are kept with a warning.
 
-## Vorhaben / Roadmap (aus README & Code ersichtlich)
+## Roadmap (evident from README & code)
 
-- Nummerierte Update-Einträge mit persistenten Zählern (`updateEntryCounters`), die auch nach
-  Löschen von Einträgen nicht wiederverwendet werden; beide Titelformate
-  (`Update [Name] #N` und Legacy `Update #N for [Name]`) zählen mit.
-- Flexible Delimiter (auch Nicht-Kommentar-Formen), korrekte Behandlung von
-  `<!-- ... end -->`-Sonderfällen beim Schließen.
-- Umfangreiche Regression-Tests für Pause-, Rollback- und Nebenläufigkeitsszenarien.
+- Numbered update entries with persistent counters (`updateEntryCounters`) that are not reused
+  even after entries are deleted; both title formats
+  (`Update [Name] #N` and legacy `Update #N for [Name]`) count.
+- Flexible delimiters (also non-comment forms), correct handling of
+  `<!-- ... end -->` special cases when closing.
+- Extensive regression tests for pause, rollback and concurrency scenarios.
 
-## Entwicklungs-Workflow
+## Development workflow
 
-- **Tests:** `node --test test/*.test.mjs` (Node-Test-Runner, VM-basierte Host-Stubs, kein DOM nötig).
-- **Lokale Struktur:** `index.js` (gesamte Logik), `index.html` (Settings-Markup, gespiegelt in
-  `renderSettings()` in `index.js` — Sync wird durch `test/settings-ui.test.mjs` erzwungen),
-  `style.css` (reines Layout-Styling der Settings, via `manifest.json` `css`/`dark_css` geladen),
+- **Tests:** `node --test test/*.test.mjs` (Node test runner, VM-based host stubs, no DOM needed).
+- **Local structure:** `index.js` (all logic), `index.html` (settings markup, mirrored in
+  `renderSettings()` in `index.js` — sync enforced by `test/settings-ui.test.mjs`),
+  `style.css` (pure layout styling of the settings, loaded via `manifest.json` `css`/`dark_css`),
   `manifest.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`.
-- **Debugging in SillyTavern:** Konsole filtern auf `[CharacterSaver]`; Test-Hooks über
-  `globalThis.CharacterSaver` (siehe Export am Ende von `index.js`).
-- **Keine neuen Dependencies** einführen; Extension bleibt plain JS ohne Build.
+- **Debugging in SillyTavern:** filter the console for `[CharacterSaver]`; test hooks via
+  `globalThis.CharacterSaver` (see export at the end of `index.js`).
+- **Do not introduce new dependencies**; the extension stays plain JS without a build.
 
-## Konventionen
+## Conventions
 
-- Console-Logging mit Präfix `[CharacterSaver]`; `toastr` für Nutzerhinweise (nur wenn definiert).
-- Settings-Defaults in `defaultSettings` in `index.js`; Persistenz über `extension_settings.characterSaver`.
-- Settings-UI: Pause-Toggle, „History" und „Decision log" oben immer sichtbar; der Rest in
-  aufklappbaren Abschnitten (verschachtelte `inline-drawer`s). Beim Umstrukturieren darf keine
-  Funktion verschwinden: `test/settings-ui.test.mjs` prüft Spiegelung und alle Control-IDs.
-- Entry-Defaults: Character-Einträge order 99 / vectorized an; Update-Einträge order 100 /
-  vectorized an, depth 4, probability 100, position 0; "All NPC" constant, order 98, vectorized aus.
+- Console logging with prefix `[CharacterSaver]`; `toastr` for user notices (only if defined).
+- Settings defaults in `defaultSettings` in `index.js`; persistence via `extension_settings.characterSaver`.
+- Settings UI: pause toggle, "History" and "Decision log" always visible at the top; everything
+  else in collapsible sections (nested `inline-drawer`s). When restructuring, no function may
+  disappear: `test/settings-ui.test.mjs` checks mirroring and all control IDs.
+- Entry defaults: character entries order 99 / vectorized on; update entries order 100 /
+  vectorized on, depth 4, probability 100, position 0; "All NPC" constant, order 98, vectorized off.
