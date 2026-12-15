@@ -1184,6 +1184,33 @@ test('decision model YES activates the update entry; prompt contains stem and up
     assert.equal(recent[0].disabled, false);
 });
 
+test('findCharacterStem collects only activated entries of the character', () => {
+    const env = setup();
+    const stem = env.api.findCharacterStem({ entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+        1: { uid: 1, comment: 'Update for Alice', content: 'Active update.' },
+        2: { uid: 2, comment: 'Update Alice #2', content: 'Pending update.', disable: true },
+        3: { uid: 3, comment: 'Update #3 for Alice', content: 'Legacy pending.', disable: true },
+        4: { uid: 4, comment: 'Character: Bob', content: 'Bob stem.' },
+    } }, 'Alice');
+    assert.equal(stem, 'Alice stem.\nActive update.');
+});
+
+test('decision model prompt stem excludes deactivated entries', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+        1: { uid: 1, comment: 'Update for Alice', content: 'Pending update.', disable: true },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    const userContent = body.messages[1].content;
+    assert.match(userContent, /Alice stem\./);
+    assert.doesNotMatch(userContent, /Pending update\./);
+    assert.match(userContent, /Learns to fly\./);
+});
+
 test('decision model NO, non-YES or API error keeps the update entry deactivated', async () => {
     for (const answer of ['NO', 'Maybe', 'error']) {
         const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });

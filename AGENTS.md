@@ -67,7 +67,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).
   Update entries are saved with `disable: true` while the decision model is active and only
   activated on confirmation (the `disable` field is the kill switch in `world-info.js`); the stem
-  is captured before the update is written. Decision requests run with a configurable timeout
+  is captured before the update is written. Only activated entries (no `disable` flag) go into
+  the stem sent to the decision model (`findCharacterStem`) — it sees exactly what the chat prompt
+  sees, deactivated entries are excluded. Decision requests run with a configurable timeout
   (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController); an abort counts as
   "not confirmed", like any error. Test option: button "Test decision model" or
   `CharacterSaver.testDecisionModel()`.

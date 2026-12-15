@@ -1184,11 +1184,14 @@ function isDuplicateUpdate(worldData, characterName, updateContent) {
 
 /**
  * Collects the existing character stem: the character entry plus all of its
- * update entries. Used as the reference for the decision model.
+ * update entries. Only activated entries (no `disable` flag) are included —
+ * the decision model must see exactly what the chat prompt sees. Used as the
+ * reference for the decision model.
  */
 function findCharacterStem(worldData, characterName) {
     const parts = [];
     for (const entry of Object.values(worldData.entries || {})) {
+        if (entry.disable) continue;
         if (entry.comment === `Character: ${characterName}`
             || isUpdateCommentForCharacter(entry.comment || '', characterName)) {
             if (entry.content) parts.push(entry.content);
