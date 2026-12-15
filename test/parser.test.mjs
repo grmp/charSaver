@@ -1748,6 +1748,28 @@ test('history opens in a new window and contains the captured entries', async ()
     assert.ok(doc.startsWith('<!DOCTYPE html>'));
 });
 
+test('history entries carry the capture timestamp and render it, not the window-open time', async () => {
+    const env = setup();
+    const before = Date.now();
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Desc.</npc>') + '\n' + wrap('<npc_update name="Alice">Grows.</npc_update>', true) });
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    const after = Date.now();
+    const saved = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved.length, 2);
+    for (const entry of saved) {
+        assert.equal(typeof entry.timestamp, 'number');
+        assert.ok(entry.timestamp >= before && entry.timestamp <= after);
+    }
+    const html = env.api.renderRecentEntriesRows(saved);
+    for (const entry of saved) {
+        assert.ok(html.includes(new Date(entry.timestamp).toLocaleString()));
+    }
+    // legacy entries persisted without a timestamp must not show the render time
+    const legacy = env.api.renderRecentEntriesRows([{ worldName: 'Test', uid: 7, kind: 'update', characterName: 'Old', comment: 'Update Old #1', preview: '' }]);
+    assert.ok(legacy.includes('unknown'));
+});
+
 test('decision log records requests with sent data, raw answer and outcome', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },

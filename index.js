@@ -1550,6 +1550,7 @@ async function testDecisionModel() {
  */
 function recordRecentEntry(entry) {
     if (!Array.isArray(settings.recentEntries)) settings.recentEntries = [];
+    if (!Number.isFinite(Number(entry.timestamp))) entry.timestamp = Date.now();
     settings.recentEntries.unshift(entry);
     if (settings.recentEntries.length > MAX_RECENT_ENTRIES) {
         settings.recentEntries.length = MAX_RECENT_ENTRIES;
@@ -1656,8 +1657,9 @@ button.danger { background: #7a3030; }
 `;
 
 function formatLogTime(timestamp) {
-    const date = new Date(Number(timestamp) || Date.now());
-    return date.toLocaleString();
+    const value = Number(timestamp);
+    if (!Number.isFinite(value) || value <= 0) return 'unknown';
+    return new Date(value).toLocaleString();
 }
 
 /**
