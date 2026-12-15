@@ -26,6 +26,11 @@ aus der angezeigten Nachricht.
   4. erfolgreich verarbeitete Blöcke aus `message.mes` entfernen, `saveChatConditional()`.
 - **Nebenläufigkeit:** Alle Schreibzugriffe auf ein Lorebook werden über `queueWorldWrite()`
   pro Lorebook-Namen serialisiert (frische Daten via `structuredClone(await loadWorldInfo(...))`).
+  Der Decision-Request läuft außerhalb dieser Sperre (`createOrUpdateLorebookEntry`: Phase 1 schreibt
+  den evtl. deaktivierten Eintrag in der Queue, Phase 2 fragt das Modell, die Aktivierung geht via
+  `activateUpdateEntry` erneut durch die Queue mit frischen Daten). Im Append-Modus aktiviert eine
+  Bestätigung nur, wenn der eigene Chunk noch der letzte im geteilten Eintrag ist — der jüngste
+  Sibling-Entscheid gewinnt, wie im sequentiellen Ablauf.
 - **Pause-/Chat-Wechsel-Sicherheit:** `createProcessingContext()` kapselt `pauseGeneration` und
   `chatGeneration`. Pausieren oder Chat-Wechsel invalidiert laufende Operationen; bereits laufende
   Saves dürfen fertig werden, aber es werden keine neuen Blöcke entfernt. Unpausen reviveled

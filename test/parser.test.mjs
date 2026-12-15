@@ -1944,3 +1944,77 @@ test('auto-created lorebook names avoid same-minute collisions', async () => {
     assert.equal(env.worlds[created].entries[0].key[0], 'Alice');
     assert.equal(env.context.chat[0].mes, '');
 });
+
+// --- Stage 2: decision outside the write queue, cleanup, log fallback -------
+
+test('a pending decision request does not block other lorebook writes', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const gate = deferred();
+    env.context.__fetchResponder = () => gate.promise;   // decision hangs
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Slow.</npc_update>', true) });
+    const pending = env.api.processUpdates(0);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // The update entry is already saved (deactivated) while the decision hangs.
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.ok(entry, 'the entry must be saved before the decision answers');
+    assert.equal(entry.disable, true);
+
+    // Another write to the same lorebook completes while the decision pends.
+    assert.equal(await env.api.setRecentEntryDisabled('Test', entry.uid, true), true);
+    assert.equal(env.world.entries[entry.uid].disable, true);
+
+    gate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await pending;
+    assert.equal(env.world.entries[entry.uid].disable, false);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('append mode: a later sibling decision governs the shared update entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const firstGate = deferred();
+    const answers = [
+        firstGate.promise,
+        Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'NO' } }] }) }),
+    ];
+    let call = 0;
+    env.context.__fetchResponder = () => answers[call++];
+
+    const first = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'First update.');
+    await new Promise(resolve => setImmediate(resolve));
+    const second = await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Second update.');
+    assert.equal(second, true);
+
+    const entry = () => Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    // The second update appended while the first decision was still pending;
+    // its declined decision leaves the shared entry deactivated.
+    assert.equal(entry().content, 'First update.\nSecond update.');
+    assert.equal(entry().disable, true);
+
+    // The first decision confirms, but must not enable the shared entry that
+    // a later, declined sibling governs.
+    firstGate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await first;
+    assert.equal(entry().disable, true);
+});
+
+test('separate mode: decisions activate their own numbered entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, separateUpdateEntries: true });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'One.'), true);
+    assert.equal(env.world.entries[0].disable, false);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+});
+
+test('the decision-log fallback popup reuses the rendered rows', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__windowBlocked = true;
+    assert.equal(env.api.openDecisionLogWindow(), null);
+    const popup = env.context.__popupCalls.at(-1)[0];
+    assert.ok(popup.includes('Decision Log'));
+    assert.ok(popup.includes('CONFIRMED'));
+    assert.ok(!popup.includes('<!DOCTYPE'), 'the fallback shows rows, not the whole window document');
+});

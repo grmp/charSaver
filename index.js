@@ -779,6 +779,15 @@ function stripBlockDelimiters(block, startDelimiter, endDelimiter) {
         .trim();
 }
 
+// Legacy name formats tried when no npc/npc_update name attribute exists.
+const LEGACY_NAME_PATTERNS = [
+    /\*\*Name:\*\*\s*(.+)/im,           // **Name:** X
+    /\*\*Name\*\*:\s*(.+)/im,            // **Name**: X
+    /Name\s*:\s*(.+)/im,                 // Name: X
+    /^\*\*([^*]+)\*\*\s*$/m,             // **John Doe** (standalone, first line)
+    /\*\*([^*]+)\*\*\s*[\r\n]/,          // **John Doe** (followed by newline)
+];
+
 /**
  * Parses a character block to extract name and description
  */
@@ -793,18 +802,10 @@ function parseCharacterBlock(block) {
 
         // Look for Name: field (with or without bold markdown, various whitespace)
         // Or just a bolded name like **John Doe**
-        const namePatterns = [
-            /\*\*Name:\*\*\s*(.+)/im,           // **Name:** X
-            /\*\*Name\*\*:\s*(.+)/im,            // **Name**: X
-            /Name\s*:\s*(.+)/im,                 // Name: X
-            /^\*\*([^*]+)\*\*\s*$/m,             // **John Doe** (standalone, first line)
-            /\*\*([^*]+)\*\*\s*[\r\n]/,          // **John Doe** (followed by newline)
-        ];
-
         let characterName = null;
         let namePatternUsed = null;
 
-        for (const pattern of namePatterns) {
+        for (const pattern of LEGACY_NAME_PATTERNS) {
             const match = content.match(pattern);
             if (match) {
                 characterName = match[1].trim();
@@ -817,11 +818,6 @@ function parseCharacterBlock(block) {
         if (!characterName) {
             console.warn(`[${MODULE_NAME}] Could not extract character name from block`);
             console.debug(`[${MODULE_NAME}] Block content:`, content);
-            return null;
-        }
-
-        if (!characterName) {
-            console.warn(`[${MODULE_NAME}] Empty character name in block`);
             return null;
         }
 
@@ -840,30 +836,6 @@ function parseCharacterBlock(block) {
 }
 
 /**
- * Removes character progression update blocks from a message
- */
-function removeUpdateBlocks(messageContent) {
-    const regex = new RegExp(
-        `\\s*${escapeRegExp(settings.updateStartDelimiter)}[\\s\\S]*?${escapeRegExp(settings.updateEndDelimiter)}\\s*`,
-        'gi'
-    );
-
-    return messageContent.replace(regex, '').trim();
-}
-
-/**
- * Removes character introduction blocks from a message
- */
-function removeCharacterBlocks(messageContent) {
-    const regex = new RegExp(
-        `\\s*${escapeRegExp(START_DELIMITER())}[\\s\\S]*?${escapeRegExp(END_DELIMITER())}\\s*`,
-        'gi'
-    );
-
-    return messageContent.replace(regex, '').trim();
-}
-
-/**
  * Parses a character progression update block to extract name and content
  */
 function parseUpdateBlock(block) {
@@ -875,18 +847,10 @@ function parseUpdateBlock(block) {
             return { name: npc.name, content };
         }
 
-        // Reuse the same namePatterns from parseCharacterBlock for consistency
-        const namePatterns = [
-            /\*\*Name:\*\*\s*(.+)/im,
-            /\*\*Name\*\*:\s*(.+)/im,
-            /Name\s*:\s*(.+)/im,
-            /^\*\*([^*]+)\*\*\s*$/m,
-            /\*\*([^*]+)\*\*\s*[\r\n]/,
-        ];
-
+        // Reuse the legacy name patterns from parseCharacterBlock for consistency
         let characterName = null;
 
-        for (const pattern of namePatterns) {
+        for (const pattern of LEGACY_NAME_PATTERNS) {
             const match = content.match(pattern);
             if (match) {
                 characterName = match[1].trim();
@@ -1780,12 +1744,12 @@ function clearDecisionLog() {
 }
 
 /**
- * Full standalone document for the decision-log window.
+ * Rows for the decision-log list, shared by the standalone window and the
+ * in-app fallback popup.
  */
-function buildDecisionLogDocument(entries) {
-    const rows = !entries.length
-        ? '<p class="empty">No decision requests recorded yet.</p>'
-        : entries.map((entry, index) => `
+function renderDecisionLogRows(entries) {
+    if (!entries.length) return '<p class="empty">No decision requests recorded yet.</p>';
+    return entries.map((entry, index) => `
 <div class="entry" data-index="${index}">
     <div>
         <span class="badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
@@ -1798,10 +1762,16 @@ function buildDecisionLogDocument(entries) {
     <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
     <details><summary>Sent update</summary><pre>${escapeHtml(entry.update || '')}</pre></details>
 </div>`).join('');
+}
+
+/**
+ * Full standalone document for the decision-log window.
+ */
+function buildDecisionLogDocument(entries) {
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – Decision Log</title><style>${WINDOW_CSS}</style></head>`
         + `<body><h1>Character Saver – Decision Log</h1>`
         + `<div class="toolbar"><button id="char-saver-clear-decision-log">Clear log</button><small>Every decision-model request with the sent data, raw answer and the resulting activation decision (newest first).</small></div>`
-        + `<div id="char-saver-decision-log">${rows}</div>`
+        + `<div id="char-saver-decision-log">${renderDecisionLogRows(entries)}</div>`
         + `</body></html>`;
 }
 
@@ -1814,7 +1784,7 @@ function openDecisionLogWindow() {
     const win = openHtmlWindow('charSaverDecisionLog', html);
     if (!win) {
         callGenericPopup(
-            `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${html.includes('class="entry"') ? html.split('<div id="char-saver-decision-log">')[1].split('</div>')[0] : '<p class="empty">No decision requests recorded yet.</p>'}</div>`,
+            `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${renderDecisionLogRows(entries)}</div>`,
             POPUP_TYPE.TEXT,
             '',
             { wide: true, large: true, okButton: 'Close' }
@@ -2093,38 +2063,45 @@ function nextUpdateNumber(worldData, worldName, characterName) {
 
 /**
  * Creates a numbered update entry or appends to the unnumbered entry.
+ * The write is serialized through the lorebook's write queue; the
+ * decision-model request runs outside the queue so a slow answer does not
+ * block other writes (history actions, other entries). Activation re-enters
+ * the queue with fresh data.
  */
 async function createOrUpdateLorebookEntry(worldName, characterName, updateContent, processing = createProcessingContext()) {
     const separateUpdates = settings.separateUpdateEntries === true;
-    return queueWorldWrite(worldName, async () => {
+    const decisionMode = settings.useDecisionModel === true;
+
+    // Phase 1 (serialized): duplicate checks and the write itself, saved
+    // deactivated when the decision model reviews it.
+    const saved = await queueWorldWrite(worldName, async () => {
         try {
-            if (!processing.canProcess()) return false;
+            if (!processing.canProcess()) return null;
             console.log(`[${MODULE_NAME}] Creating/updating entry for '${characterName}' in World Info: '${worldName}'`);
 
             const worldData = structuredClone(await loadWorldInfo(worldName));
 
-            if (!processing.canProcess()) return false;
+            if (!processing.canProcess()) return null;
 
             if (!worldData) {
                 console.error(`[${MODULE_NAME}] Failed to load World Info: ${worldName}`);
-                return false;
+                return null;
             }
 
             // Word-identical updates are not taken over; the block still counts
             // as processed because its content is already stored.
             if (isDuplicateUpdate(worldData, characterName, updateContent)) {
                 console.log(`[${MODULE_NAME}] Skipping word-identical update for '${characterName}' (already stored in '${worldName}')`);
-                return true;
+                return { duplicate: true };
             }
 
             const duplicateUpdate = findUpdateEntries(worldData, characterName)
                 .find(entry => contentContainsBlock(entry.content, updateContent));
             if (duplicateUpdate) {
                 console.log(`[${MODULE_NAME}] Identical update already stored for '${characterName}', skipping`);
-                return true;
+                return { duplicate: true };
             }
 
-            const decisionMode = settings.useDecisionModel === true;
             // Capture the stem before this update is written, so the decision
             // question compares against the pre-existing character only.
             const existingStem = decisionMode ? findCharacterStem(worldData, characterName) : '';
@@ -2168,42 +2145,70 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 saveSettings();
             }
 
-            // The decision model gates activation: the update entry stays
-            // deactivated unless the LLM confirms it extends the character stem.
-            let activated = !decisionMode;
-            if (decisionMode && processing.canProcess()) {
-                const confirmed = await askDecisionModel(
-                    characterName,
-                    existingStem,
-                    updateContent
-                );
-                if (confirmed && processing.canProcess()) {
-                    const freshData = structuredClone(await loadWorldInfo(worldName));
-                    const freshEntry = freshData && separateUpdates
-                        ? Object.values(freshData.entries || {}).find(entry => entry.comment === `Update ${characterName} #${number}`)
-                        : freshData && findUpdateEntry(freshData, characterName);
-                    if (freshEntry) {
-                        freshEntry.disable = false;
-                        await saveWorldInfo(worldName, freshData, true);
-                        activated = true;
-                    }
-                }
-            }
-
-            recordRecentEntry({
-                worldName,
-                uid: targetEntry.uid,
-                kind: 'update',
-                characterName,
-                comment: targetEntry.comment,
-                preview: previewText(updateContent),
-                disabled: !activated,
-            });
-
-            console.log(`[${MODULE_NAME}] World Info saved successfully for update: ${characterName}`);
-            return true;
+            return { uid: targetEntry.uid, comment: targetEntry.comment, number, stem: existingStem };
         } catch (error) {
             console.error(`[${MODULE_NAME}] Error creating/updating lorebook entry:`, error);
+            return null;
+        }
+    });
+
+    // A failed write leaves the block for retry; duplicates count as processed.
+    if (!saved) return false;
+    if (saved.duplicate) return true;
+
+    // Phase 2 (outside the write queue): the decision model gates activation.
+    let activated = !decisionMode;
+    if (decisionMode && processing.canProcess()) {
+        const confirmed = await askDecisionModel(
+            characterName,
+            saved.stem,
+            updateContent
+        );
+        if (confirmed && processing.canProcess()) {
+            activated = await activateUpdateEntry(worldName, characterName, updateContent, saved.number, processing);
+        }
+    }
+
+    recordRecentEntry({
+        worldName,
+        uid: saved.uid,
+        kind: 'update',
+        characterName,
+        comment: saved.comment,
+        preview: previewText(updateContent),
+        disabled: !activated,
+    });
+
+    console.log(`[${MODULE_NAME}] World Info saved successfully for update: ${characterName}`);
+    return true;
+}
+
+/**
+ * Activates a saved update entry after the decision model confirmed it.
+ * Re-enters the write queue with fresh data. In append mode the shared entry
+ * is only activated while this update is still its latest chunk: a sibling
+ * update saved in the meantime governs the entry's state, matching the
+ * sequential behavior.
+ */
+async function activateUpdateEntry(worldName, characterName, updateContent, number, processing) {
+    const separateUpdates = settings.separateUpdateEntries === true;
+    return queueWorldWrite(worldName, async () => {
+        try {
+            if (!processing.canProcess()) return false;
+            const freshData = structuredClone(await loadWorldInfo(worldName));
+            const freshEntry = freshData && separateUpdates
+                ? Object.values(freshData.entries || {}).find(entry => entry.comment === `Update ${characterName} #${number}`)
+                : freshData && findUpdateEntry(freshData, characterName);
+            if (!freshEntry) return false;
+            if (!separateUpdates && !String(freshEntry.content || '').endsWith(updateContent)) {
+                console.log(`[${MODULE_NAME}] A later update governs the shared entry for '${characterName}'; leaving it deactivated`);
+                return false;
+            }
+            freshEntry.disable = false;
+            await saveWorldInfo(worldName, freshData, true);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to activate update entry for '${characterName}':`, error);
             return false;
         }
     });
@@ -2513,7 +2518,6 @@ if (typeof globalThis !== 'undefined') {
         processMessage,
         detectUpdateBlocks,
         parseUpdateBlock,
-        removeUpdateBlocks,
         findUpdateEntry,
         isPausedForChat,
         setPausedForChat,
@@ -2552,7 +2556,9 @@ if (typeof globalThis !== 'undefined') {
         recordDecisionLog,
         getDecisionLog,
         clearDecisionLog,
+        renderDecisionLogRows,
         buildDecisionLogDocument,
         openDecisionLogWindow,
+        activateUpdateEntry,
     };
 }
