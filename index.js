@@ -21,6 +21,35 @@ const defaultSettings = {
     // Lorebook settings
     lorebookScope: 'chat',
     characterLorebooks: {},
+
+    // Decision model: an LLM decides whether an update is a relevant extension
+    // of the existing character. Update entries are saved deactivated and only
+    // activated when the decision model confirms. The connection is fully
+    // self-contained (own base URL / model / API key in the extension settings),
+    // independent of SillyTavern's connection profiles and secret store.
+    useDecisionModel: false,
+    decisionConnection: {
+        baseUrl: '',  // e.g. https://openrouter.ai/api/v1 (or .../api/v1/systemone)
+        model: '',    // e.g. jev-latest
+        apiKey: '',   // stored in the extension settings
+    },
+    decisionMaxTokens: 512,
+    // 'auto' detects the Decisions/System One API from the base URL suffix
+    // (/decisions or /systemone); 'chat' posts to {baseUrl}/chat/completions.
+    decisionApiMode: 'auto',
+    // Minimum "noul" probability (0..1) of the Decisions/System One answer to
+    // count as confirmation.
+    decisionNoulThreshold: 0.5,
+
+    // Seconds before a pending decision request is aborted. A timed-out
+    // request counts as "not confirmed", like other errors.
+    decisionTimeoutSeconds: 30,
+
+    // Log of the most recently captured entries (shown via the menu entry)
+    recentEntries: [],
+
+    // Log of decision-model requests and answers (shown via the decision log window)
+    decisionLog: [],
 };
 
 // Current settings (will be loaded from extension_settings)
@@ -72,6 +101,7 @@ import {
     saveWorldInfo,
     createNewWorldInfo,
     deleteWorldInfo,
+    deleteWorldInfoEntry,
     updateWorldInfoList,
 } from '../../../../scripts/world-info.js';
 
@@ -92,15 +122,40 @@ import {
 console.log(`[${MODULE_NAME}] All imports successful`);
 
 /**
+ * Returns a copy of the settings that is safe to log: the decision
+ * connection's API key is replaced by a placeholder.
+ */
+function redactSettingsForLog() {
+    const connection = settings.decisionConnection;
+    return {
+        ...settings,
+        decisionConnection: { ...connection, apiKey: connection?.apiKey ? '(set)' : '' },
+    };
+}
+
+/**
  * Loads settings from extension_settings
  */
 function loadSettings() {
     if (extension_settings && extension_settings.characterSaver) {
         settings = { ...defaultSettings, ...extension_settings.characterSaver };
-        console.log(`[${MODULE_NAME}] Settings loaded:`, settings);
+        settings.decisionConnection = { ...defaultSettings.decisionConnection, ...(settings.decisionConnection || {}) };
+        // Migrate an old connection-profile choice: base URL and model can be
+        // copied over, the API key cannot (secrets are not client-readable).
+        if (settings.decisionProfileId && !settings.decisionConnection.baseUrl) {
+            const profile = extension_settings?.connectionManager?.profiles
+                ?.find(candidate => candidate.id === settings.decisionProfileId);
+            if (profile) {
+                settings.decisionConnection.baseUrl = profile['api-url'] || '';
+                settings.decisionConnection.model = profile.model || '';
+                delete settings.decisionProfileId;
+                saveSettings();
+            }
+        }
+        console.log(`[${MODULE_NAME}] Settings loaded`, redactSettingsForLog());
     } else {
         settings = { ...defaultSettings };
-        console.log(`[${MODULE_NAME}] Using default settings:`, settings);
+        console.log(`[${MODULE_NAME}] Using default settings`, redactSettingsForLog());
     }
 }
 
@@ -111,7 +166,7 @@ function saveSettings() {
     if (extension_settings) {
         extension_settings.characterSaver = { ...settings };
         saveSettingsDebounced();
-        console.log(`[${MODULE_NAME}] Settings saved:`, settings);
+        console.log(`[${MODULE_NAME}] Settings saved`, redactSettingsForLog());
     }
 }
 
@@ -126,8 +181,7 @@ async function renderSettings() {
     }
 
     // Build HTML inline (for development when extension is outside SillyTavern folder)
-    container.innerHTML = `
-<div class="character_saver_settings">
+    container.innerHTML = `<div class="character_saver_settings">
     <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
             <b>Character Saver</b>
@@ -137,86 +191,178 @@ async function renderSettings() {
             <div class="marginBot5">
                 <label class="checkbox_label" for="char_saver_paused_for_chat">
                     <input id="char_saver_paused_for_chat" type="checkbox">
-                    <span>Pause for this Chat</span>
+                    <span>Pause for this chat</span>
                 </label>
-                <small>Stops new and pending processing in this chat. Unsaved delimiter blocks stay in the messages. A save already in progress may finish.</small>
+                <small>Stops all Character Saver processing in this chat. Delimiter blocks stay in the messages until it is turned off. A save already in progress may finish.</small>
             </div>
+
+            <div class="marginBot5">
+                <div class="char_saver_quick_buttons">
+                    <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-clock-rotate-left"></i>
+                        <span>History</span>
+                    </div>
+                    <div id="char_saver_decision_log_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-list-ul"></i>
+                        <span>Decision log</span>
+                    </div>
+                </div>
+                <small>History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. Both open in a new window.</small>
+            </div>
+
+            <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>
 
             <hr class="sysHR">
 
-            <div class="marginBot5">
-                <label>Lorebook</label>
-                <div class="marginBot5">
-                    <label for="char_saver_lorebook_scope">Lorebook Setting valid for</label>
-                    <select id="char_saver_lorebook_scope" class="text_pole">
-                        <option value="chat">This Chat</option>
-                        <option value="character">This Character</option>
-                    </select>
-                    <small>"This Chat": the lorebook setting applies to the current chat only. "This Character": the setting applies to all chats of the current character.</small>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-book"></i> Lorebook</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <div class="marginBot5">
-                    <label for="char_saver_lorebook_select">Lorebook</label>
-                    <select id="char_saver_lorebook_select" class="text_pole"></select>
-                    <small>Select the lorebook where characters are saved. "(not set)" asks before creating a new lorebook when a character is introduced.</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_new_lorebook_name">Create New Lorebook</label>
-                    <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook">
-                    <small>Creates a new lorebook with this name and selects it. Names must not contain ":".</small>
-                </div>
-            </div>
-
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Character Creation</label>
-                <div class="marginBot5">
-                    <label for="char_saver_start_delimiter">Start Delimiter</label>
-                    <input id="char_saver_start_delimiter" class="text_pole" type="text" placeholder="<!-- new character start">
-                    <small>Text that marks the beginning of a character introduction block</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_end_delimiter">End Delimiter</label>
-                    <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->">
-                    <small>Text that marks the end of a character introduction block</small>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label for="char_saver_lorebook_scope">Setting applies to</label>
+                        <select id="char_saver_lorebook_scope" class="text_pole">
+                            <option value="chat">This chat only</option>
+                            <option value="character">This character (all its chats)</option>
+                        </select>
+                        <small>"This chat only" saves the lorebook selection in the current chat. "This character" saves it on the character card and applies it to every chat of that card.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_lorebook_select">Selected lorebook</label>
+                        <select id="char_saver_lorebook_select" class="text_pole"></select>
+                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating a new lorebook when a character appears.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_new_lorebook_name">Create new lorebook</label>
+                        <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
+                        <small>Type a name and press Enter. The new lorebook is created and selected. Names must not contain ":".</small>
+                    </div>
                 </div>
             </div>
 
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Character Updates</label>
-                <div class="marginBot5">
-                    <label class="checkbox_label" for="char_saver_separate_update_entries">
-                        <input id="char_saver_separate_update_entries" type="checkbox">
-                        <span>Save each update as a separate entry</span>
-                    </label>
-                    <small>Off: append to "Update for [Name]". On: create "Update [Name] #1", "Update [Name] #2", etc. Numbers increase per character and lorebook, even after deleting entries.</small>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-user-plus"></i> Character Creation</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <div class="marginBot5">
-                    <label for="char_saver_update_start_delimiter">Start Delimiter</label>
-                    <input id="char_saver_update_start_delimiter" class="text_pole" type="text" placeholder="<!-- update character start">
-                    <small>Text that marks the beginning of a character progression block</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_update_end_delimiter">End Delimiter</label>
-                    <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->">
-                    <small>Text that marks the end of a character progression block</small>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label for="char_saver_start_delimiter">Start delimiter</label>
+                        <input id="char_saver_start_delimiter" class="text_pole" type="text" placeholder="<!-- new character start" spellcheck="false">
+                        <small>Marks the beginning of a block in which the AI introduces a new character.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_end_delimiter">End delimiter</label>
+                        <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
+                        <small>Marks the end of a character introduction block.</small>
+                    </div>
                 </div>
             </div>
 
-            <hr class="sysHR">
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-user-pen"></i> Character Updates</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label class="checkbox_label" for="char_saver_separate_update_entries">
+                            <input id="char_saver_separate_update_entries" type="checkbox">
+                            <span>Save each update as a separate entry</span>
+                        </label>
+                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_start_delimiter">Start delimiter</label>
+                        <input id="char_saver_update_start_delimiter" class="text_pole" type="text" placeholder="<!-- update character start" spellcheck="false">
+                        <small>Marks the beginning of a block in which the AI updates an existing character.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_end_delimiter">End delimiter</label>
+                        <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
+                        <small>Marks the end of a character update block.</small>
+                    </div>
+                </div>
+            </div>
 
-            <div class="marginBot5">
-                <label>Info</label>
-                <p class="margin0">
-                    Character Saver automatically creates chat lorebook entries for characters introduced by the AI:
-                </p>
-                <ul class="margin0">
-                    <li><b>Character Creation:</b> Extracts the character name and description, creates a new lorebook entry</li>
-                    <li><b>Character Updates:</b> Appends to "Update for [Name]" or creates separate numbered entries, depending on the setting above</li>
-                    <li>Delimiter blocks are removed from messages after processing</li>
-                </ul>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label class="checkbox_label" for="char_saver_use_decision_model">
+                            <input id="char_saver_use_decision_model" type="checkbox">
+                            <span>Review updates with a decision model</span>
+                        </label>
+                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). Errors or a missing connection leave the entry deactivated.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_base_url">Base URL</label>
+                        <input id="char_saver_decision_base_url" class="text_pole" type="text" placeholder="https://openrouter.ai/api/v1" spellcheck="false">
+                        <small>API root of the decision provider, independent of SillyTavern connection profiles. A URL ending in /systemone or /decisions is used as that endpoint directly (auto mode).</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_model">Model</label>
+                        <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest" spellcheck="false">
+                        <small>Model name as expected by the provider. Pin a version (e.g. typesafe/jev-1.13) for reproducible decisions; aliases like jev-latest may change.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_api_key">API key</label>
+                        <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                        <small>Stored in the extension settings and sent as Authorization: Bearer.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_api_mode">API mode</label>
+                        <select id="char_saver_decision_api_mode" class="text_pole">
+                            <option value="auto">Auto (detect from base URL)</option>
+                            <option value="chat">Chat Completions</option>
+                            <option value="decisions">Decisions API (/decisions)</option>
+                            <option value="systemone">System One API (/systemone)</option>
+                        </select>
+                        <small>Decision models like Jev (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
+                        <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
+                        <small>Minimum probability (0..1) per question — an update is confirmed only if every question reaches it. Calibrate on your own data via the decision log; 0.5 is a neutral starting point.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_max_tokens">Max tokens</label>
+                        <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
+                        <small>Token limit for the decision model's answer.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_timeout">Request timeout (seconds)</label>
+                        <input id="char_saver_decision_timeout" class="text_pole" type="number" min="5" max="300" step="5">
+                        <small>Abort a decision request after this many seconds. A timed-out update stays deactivated, like other errors.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
+                            <i class="fa-solid fa-vial"></i>
+                            <span>Test decision model</span>
+                        </div>
+                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or noul). The result is also written to the decision log.</small>
+                    </div>
+                </div>
+            </div>
+
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-circle-info"></i> How it works</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <p class="margin0">Character Saver turns delimiter blocks in AI messages into lorebook entries:</p>
+                    <ul class="margin0">
+                        <li><b>Character Creation:</b> extracts the name and description of a new character and creates a lorebook entry for it.</li>
+                        <li><b>Character Updates:</b> appends to the character's update entry or saves separate numbered entries, depending on the setting above.</li>
+                        <li>Successfully processed blocks are removed from the message; failed saves keep the block for a later retry.</li>
+                        <li>With the decision model enabled, new updates stay deactivated until the model confirms them.</li>
+                    </ul>
+                </div>
             </div>
         </div>
     </div>
@@ -232,6 +378,17 @@ async function renderSettings() {
     const lorebookScopeInput = document.getElementById('char_saver_lorebook_scope');
     const lorebookSelectInput = document.getElementById('char_saver_lorebook_select');
     const newLorebookNameInput = document.getElementById('char_saver_new_lorebook_name');
+    const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
+    const decisionBaseUrlInput = document.getElementById('char_saver_decision_base_url');
+    const decisionModelInput = document.getElementById('char_saver_decision_model');
+    const decisionApiKeyInput = document.getElementById('char_saver_decision_api_key');
+    const decisionApiModeInput = document.getElementById('char_saver_decision_api_mode');
+    const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
+    const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
+    const decisionTimeoutInput = document.getElementById('char_saver_decision_timeout');
+    const testDecisionButton = document.getElementById('char_saver_test_decision_model');
+    const decisionLogButton = document.getElementById('char_saver_decision_log_button');
+    const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
 
     if (lorebookScopeInput) {
         lorebookScopeInput.value = settings.lorebookScope === 'character' ? 'character' : 'chat';
@@ -283,6 +440,7 @@ async function renderSettings() {
         startInput.addEventListener('input', () => {
             settings.startDelimiter = startInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -291,6 +449,7 @@ async function renderSettings() {
         endInput.addEventListener('input', () => {
             settings.endDelimiter = endInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -299,6 +458,7 @@ async function renderSettings() {
         updateStartInput.addEventListener('input', () => {
             settings.updateStartDelimiter = updateStartInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
 
@@ -307,13 +467,104 @@ async function renderSettings() {
         updateEndInput.addEventListener('input', () => {
             settings.updateEndDelimiter = updateEndInput.value;
             saveSettings();
+            refreshDelimiterWarning();
         });
     }
+
+    if (decisionToggleInput) {
+        decisionToggleInput.checked = settings.useDecisionModel === true;
+        decisionToggleInput.addEventListener('change', () => {
+            settings.useDecisionModel = decisionToggleInput.checked;
+            saveSettings();
+        });
+    }
+
+    if (decisionBaseUrlInput) {
+        decisionBaseUrlInput.value = settings.decisionConnection?.baseUrl || '';
+        decisionBaseUrlInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, baseUrl: decisionBaseUrlInput.value };
+            saveSettings();
+        });
+    }
+
+    if (decisionModelInput) {
+        decisionModelInput.value = settings.decisionConnection?.model || '';
+        decisionModelInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, model: decisionModelInput.value };
+            saveSettings();
+        });
+    }
+
+    if (decisionApiKeyInput) {
+        decisionApiKeyInput.value = settings.decisionConnection?.apiKey || '';
+        decisionApiKeyInput.addEventListener('input', () => {
+            settings.decisionConnection = { ...settings.decisionConnection, apiKey: decisionApiKeyInput.value };
+            saveSettings();
+        });
+    }
+
+    if (decisionApiModeInput) {
+        decisionApiModeInput.value = settings.decisionApiMode || 'auto';
+        decisionApiModeInput.addEventListener('change', () => {
+            settings.decisionApiMode = decisionApiModeInput.value || 'auto';
+            saveSettings();
+        });
+    }
+
+    if (decisionNoulThresholdInput) {
+        decisionNoulThresholdInput.value = settings.decisionNoulThreshold;
+        decisionNoulThresholdInput.addEventListener('input', () => {
+            const value = Number(decisionNoulThresholdInput.value);
+            settings.decisionNoulThreshold = value >= 0 && value <= 1 ? value : 0.5;
+            saveSettings();
+        });
+    }
+
+    if (decisionMaxTokensInput) {
+        decisionMaxTokensInput.value = settings.decisionMaxTokens;
+        decisionMaxTokensInput.addEventListener('input', () => {
+            const value = Number(decisionMaxTokensInput.value);
+            settings.decisionMaxTokens = Number.isSafeInteger(value) && value > 0 ? value : 512;
+            saveSettings();
+        });
+    }
+
+    if (decisionTimeoutInput) {
+        decisionTimeoutInput.value = settings.decisionTimeoutSeconds;
+        decisionTimeoutInput.addEventListener('input', () => {
+            settings.decisionTimeoutSeconds = decisionTimeoutSeconds(Number(decisionTimeoutInput.value));
+            saveSettings();
+        });
+    }
+
+    if (testDecisionButton) {
+        testDecisionButton.addEventListener('click', () => {
+            testDecisionModel();
+        });
+    }
+
+    if (decisionLogButton) {
+        decisionLogButton.addEventListener('click', () => {
+            openDecisionLogWindow();
+        });
+    }
+
+    if (recentEntriesButton) {
+        recentEntriesButton.addEventListener('click', () => {
+            openRecentEntriesWindow();
+        });
+    }
+
+    refreshDelimiterWarning();
 
     console.log(`[${MODULE_NAME}] Settings UI rendered`);
 }
 
 const PAUSE_METADATA_KEY = 'characterSaverPaused';
+// Remembers per chat that the user declined the automatic lorebook creation,
+// so the ask does not repeat on every incoming message. Selecting a lorebook
+// clears it.
+const LOREBOOK_DECLINED_METADATA_KEY = 'characterSaverLorebookDeclined';
 let pauseGeneration = 0;
 let chatGeneration = 0;
 
@@ -400,9 +651,62 @@ function escapeRegExp(string) {
 }
 
 /**
+ * Delimiter configurations that cannot work: empty delimiters (nothing is
+ * detected) or creation/update delimiters that are identical or overlap (the
+ * same text would be detected as both kinds). The delimiters themselves stay
+ * exactly as configured; this only reports the problem.
+ */
+function validateDelimiterSettings() {
+    const problems = [];
+    const start = String(settings.startDelimiter ?? '');
+    const end = String(settings.endDelimiter ?? '');
+    const updateStart = String(settings.updateStartDelimiter ?? '');
+    const updateEnd = String(settings.updateEndDelimiter ?? '');
+
+    if (!start.trim()) problems.push('Character start delimiter is empty; character introductions are not detected.');
+    if (!end.trim()) problems.push('Character end delimiter is empty; character introductions are not detected.');
+    if (!updateStart.trim()) problems.push('Update start delimiter is empty; character updates are not detected.');
+    if (!updateEnd.trim()) problems.push('Update end delimiter is empty; character updates are not detected.');
+
+    // Detection is case-insensitive, so the comparison must be too.
+    const startA = start.trim().toLowerCase();
+    const endA = end.trim().toLowerCase();
+    const startB = updateStart.trim().toLowerCase();
+    const endB = updateEnd.trim().toLowerCase();
+    if (startA && startA === startB) problems.push('Character and update start delimiters are identical; blocks cannot be told apart.');
+    if (endA && endA === endB) problems.push('Character and update end delimiters are identical; blocks cannot be told apart.');
+    if (startA && startB && startA !== startB && (startA.includes(startB) || startB.includes(startA))) {
+        problems.push('Character and update start delimiters overlap; blocks may be detected twice.');
+    }
+    if (endA && endB && endA !== endB && (endA.includes(endB) || endB.includes(endA))) {
+        problems.push('Character and update end delimiters overlap; blocks may be detected twice.');
+    }
+    return problems;
+}
+
+/**
+ * Shows or hides the delimiter warning in the settings panel.
+ */
+function refreshDelimiterWarning() {
+    const warning = document.getElementById('char_saver_delimiter_warning');
+    if (!warning) return;
+    const problems = validateDelimiterSettings();
+    warning.textContent = problems.join(' ');
+    warning.hidden = problems.length === 0;
+}
+
+/**
+ * Empty delimiters would match everywhere; detection is skipped instead.
+ */
+function hasDelimiterPair(startDelimiter, endDelimiter) {
+    return String(startDelimiter ?? '').trim() !== '' && String(endDelimiter ?? '').trim() !== '';
+}
+
+/**
  * Detects all character introduction blocks in a message
  */
 function detectCharacterBlocks(messageContent) {
+    if (!hasDelimiterPair(START_DELIMITER(), END_DELIMITER())) return [];
     const blocks = [];
     const regex = new RegExp(
         `${escapeRegExp(START_DELIMITER())}([\\s\\S]*?)${escapeRegExp(END_DELIMITER())}`,
@@ -421,6 +725,7 @@ function detectCharacterBlocks(messageContent) {
  * Detects all character progression update blocks in a message
  */
 function detectUpdateBlocks(messageContent) {
+    if (!hasDelimiterPair(settings.updateStartDelimiter, settings.updateEndDelimiter)) return [];
     const blocks = [];
     const regex = new RegExp(
         `${escapeRegExp(settings.updateStartDelimiter)}([\\s\\S]*?)${escapeRegExp(settings.updateEndDelimiter)}`,
@@ -474,6 +779,15 @@ function stripBlockDelimiters(block, startDelimiter, endDelimiter) {
         .trim();
 }
 
+// Legacy name formats tried when no npc/npc_update name attribute exists.
+const LEGACY_NAME_PATTERNS = [
+    /\*\*Name:\*\*\s*(.+)/im,           // **Name:** X
+    /\*\*Name\*\*:\s*(.+)/im,            // **Name**: X
+    /Name\s*:\s*(.+)/im,                 // Name: X
+    /^\*\*([^*]+)\*\*\s*$/m,             // **John Doe** (standalone, first line)
+    /\*\*([^*]+)\*\*\s*[\r\n]/,          // **John Doe** (followed by newline)
+];
+
 /**
  * Parses a character block to extract name and description
  */
@@ -488,18 +802,10 @@ function parseCharacterBlock(block) {
 
         // Look for Name: field (with or without bold markdown, various whitespace)
         // Or just a bolded name like **John Doe**
-        const namePatterns = [
-            /\*\*Name:\*\*\s*(.+)/im,           // **Name:** X
-            /\*\*Name\*\*:\s*(.+)/im,            // **Name**: X
-            /Name\s*:\s*(.+)/im,                 // Name: X
-            /^\*\*([^*]+)\*\*\s*$/m,             // **John Doe** (standalone, first line)
-            /\*\*([^*]+)\*\*\s*[\r\n]/,          // **John Doe** (followed by newline)
-        ];
-
         let characterName = null;
         let namePatternUsed = null;
 
-        for (const pattern of namePatterns) {
+        for (const pattern of LEGACY_NAME_PATTERNS) {
             const match = content.match(pattern);
             if (match) {
                 characterName = match[1].trim();
@@ -512,11 +818,6 @@ function parseCharacterBlock(block) {
         if (!characterName) {
             console.warn(`[${MODULE_NAME}] Could not extract character name from block`);
             console.debug(`[${MODULE_NAME}] Block content:`, content);
-            return null;
-        }
-
-        if (!characterName) {
-            console.warn(`[${MODULE_NAME}] Empty character name in block`);
             return null;
         }
 
@@ -535,30 +836,6 @@ function parseCharacterBlock(block) {
 }
 
 /**
- * Removes character progression update blocks from a message
- */
-function removeUpdateBlocks(messageContent) {
-    const regex = new RegExp(
-        `\\s*${escapeRegExp(settings.updateStartDelimiter)}[\\s\\S]*?${escapeRegExp(settings.updateEndDelimiter)}\\s*`,
-        'gi'
-    );
-
-    return messageContent.replace(regex, '').trim();
-}
-
-/**
- * Removes character introduction blocks from a message
- */
-function removeCharacterBlocks(messageContent) {
-    const regex = new RegExp(
-        `\\s*${escapeRegExp(START_DELIMITER())}[\\s\\S]*?${escapeRegExp(END_DELIMITER())}\\s*`,
-        'gi'
-    );
-
-    return messageContent.replace(regex, '').trim();
-}
-
-/**
  * Parses a character progression update block to extract name and content
  */
 function parseUpdateBlock(block) {
@@ -570,18 +847,10 @@ function parseUpdateBlock(block) {
             return { name: npc.name, content };
         }
 
-        // Reuse the same namePatterns from parseCharacterBlock for consistency
-        const namePatterns = [
-            /\*\*Name:\*\*\s*(.+)/im,
-            /\*\*Name\*\*:\s*(.+)/im,
-            /Name\s*:\s*(.+)/im,
-            /^\*\*([^*]+)\*\*\s*$/m,
-            /\*\*([^*]+)\*\*\s*[\r\n]/,
-        ];
-
+        // Reuse the legacy name patterns from parseCharacterBlock for consistency
         let characterName = null;
 
-        for (const pattern of namePatterns) {
+        for (const pattern of LEGACY_NAME_PATTERNS) {
             const match = content.match(pattern);
             if (match) {
                 characterName = match[1].trim();
@@ -689,6 +958,24 @@ function createLorebookSelectionContext() {
 }
 
 /**
+ * Returns whether the user declined the automatic lorebook creation for the
+ * current chat.
+ */
+function isLorebookAskDeclined() {
+    return chat_metadata?.[LOREBOOK_DECLINED_METADATA_KEY] === true;
+}
+
+/**
+ * Remembers a declined lorebook creation for the current chat.
+ */
+function declineLorebookAsk() {
+    if (!chat_metadata) return;
+    chat_metadata[LOREBOOK_DECLINED_METADATA_KEY] = true;
+    saveMetadata();
+    console.log(`[${MODULE_NAME}] Lorebook creation declined for this chat`);
+}
+
+/**
  * Stores the lorebook name for the current chat or character.
  */
 function setConfiguredLorebookName(worldName) {
@@ -707,8 +994,12 @@ function setConfiguredLorebookName(worldName) {
         if (worldName) chat_metadata[CHAR_SAVER_WORLD_METADATA_KEY] = worldName;
         else delete chat_metadata[CHAR_SAVER_WORLD_METADATA_KEY];
     }
+    // Selecting a lorebook re-enables automatic creation after a decline.
+    const declinedCleared = !!worldName && !!chat_metadata
+        && Object.hasOwn(chat_metadata, LOREBOOK_DECLINED_METADATA_KEY);
+    if (declinedCleared) delete chat_metadata[LOREBOOK_DECLINED_METADATA_KEY];
     const nativeChanged = syncChatLorebook(worldName);
-    if (scope === 'chat' || nativeChanged) saveMetadata();
+    if (scope === 'chat' || nativeChanged || declinedCleared) saveMetadata();
 }
 
 /**
@@ -786,6 +1077,780 @@ function refreshLorebookSelect(select) {
     select.value = current && world_names.includes(current) ? current : '';
 }
 
+// Maximum number of captured entries kept in the recent-entries log.
+const MAX_RECENT_ENTRIES = 50;
+
+const DECISION_SYSTEM_PROMPT = 'You are a strict decision model for a lorebook (world info). '
+    + 'Decide whether a proposed update is a relevant extension of the existing character. '
+    + 'Answer only with YES or NO.';
+
+// The typed-questions request asks two atomic noul questions (one judgment
+// each, per decision-model best practice) and confirms only if every answer
+// reaches the threshold. `instructions` reference the state fields by name.
+const DECISION_QUESTIONS = [
+    {
+        key: 'on_character',
+        instructions: 'Does `proposed_update` concern the character `character` — not a different person, faction, or topic?',
+        criteria: {
+            true: 'Every statement in `proposed_update` is about the character `character`.',
+            false: 'The update is about a different person, faction, or topic, or about no specific character.',
+        },
+    },
+    {
+        key: 'adds_new_information',
+        instructions: 'Does `proposed_update` state at least one fact about the character that is not already stated or directly implied in `existing_stem`?',
+        criteria: {
+            true: 'At least one statement in `proposed_update` is new information about the character and does not contradict `existing_stem`.',
+            false: 'Every statement in `proposed_update` is already stated or directly implied in `existing_stem`, or contradicts it.',
+        },
+    },
+];
+
+// Cap for the stem sent to the decision model; the decision log still records
+// the full stem.
+const MAX_STEM_PROMPT_CHARS = 4000;
+
+/**
+ * Keeps the tail of a long stem so the prompt stays within a reasonable size.
+ */
+function truncateStemForPrompt(stem, max = MAX_STEM_PROMPT_CHARS) {
+    const text = String(stem || '');
+    if (text.length <= max) return text;
+    return `\n[... earlier entries truncated ...]\n${text.slice(text.length - max)}`;
+}
+
+/**
+ * Normalizes text for word-identical comparison: whitespace runs collapse to
+ * single spaces and the ends are trimmed, so formatting-only differences do not
+ * hide a duplicate.
+ */
+function normalizeForDuplicateCheck(text) {
+    return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Short single-line preview for the recent-entries list.
+ */
+function previewText(text, max = 200) {
+    return normalizeForDuplicateCheck(text).slice(0, max);
+}
+
+/**
+ * Returns true when any entry in the lorebook already has word-identical content.
+ */
+function isDuplicateContent(worldData, content) {
+    const normalized = normalizeForDuplicateCheck(content);
+    if (!normalized) return false;
+    return Object.values(worldData.entries || {})
+        .some(entry => normalizeForDuplicateCheck(entry.content) === normalized);
+}
+
+/**
+ * Matches both update title formats (current and legacy) for a character.
+ */
+function isUpdateCommentForCharacter(comment, characterName) {
+    if (comment === `Update for ${characterName}`) return true;
+    const name = escapeRegExp(characterName);
+    return new RegExp(`^Update ${name} #[1-9]\\d*$`).test(comment)
+        || new RegExp(`^Update #[1-9]\\d* for ${name}$`).test(comment);
+}
+
+/**
+ * Returns true when the update content is already stored verbatim (word-identical)
+ * in an update entry of this character, either as the whole entry (separate mode)
+ * or as an appended chunk (append mode).
+ */
+function isDuplicateUpdate(worldData, characterName, updateContent) {
+    const normalized = normalizeForDuplicateCheck(updateContent);
+    if (!normalized) return false;
+    for (const entry of Object.values(worldData.entries || {})) {
+        if (!isUpdateCommentForCharacter(entry.comment || '', characterName)) continue;
+        const existing = normalizeForDuplicateCheck(entry.content);
+        if (existing && (existing === normalized || existing.includes(normalized))) return true;
+    }
+    return false;
+}
+
+/**
+ * Collects the existing character stem: the character entry plus all of its
+ * update entries. Used as the reference for the decision model.
+ */
+function findCharacterStem(worldData, characterName) {
+    const parts = [];
+    for (const entry of Object.values(worldData.entries || {})) {
+        if (entry.comment === `Character: ${characterName}`
+            || isUpdateCommentForCharacter(entry.comment || '', characterName)) {
+            if (entry.content) parts.push(entry.content);
+        }
+    }
+    return parts.join('\n');
+}
+
+/**
+ * Flattens an error and its `cause` chain into one readable message, e.g.
+ * "API request failed: Not Found".
+ */
+function formatDecisionError(error) {
+    const parts = [];
+    let current = error;
+    while (current && parts.length < 6) {
+        const message = String(current?.message || current);
+        if (message && !parts.includes(message)) parts.push(message);
+        current = current?.cause;
+    }
+    return parts.join(': ') || 'Unknown error';
+}
+
+/**
+ * The decision model's own connection (base URL, model, API key), stored in
+ * the extension settings. Fully independent of SillyTavern's connection
+ * profiles and secret store.
+ */
+function getDecisionConnection() {
+    return {
+        baseUrl: String(settings.decisionConnection?.baseUrl || '').replace(/\/+$/, ''),
+        model: String(settings.decisionConnection?.model || ''),
+        apiKey: String(settings.decisionConnection?.apiKey || ''),
+    };
+}
+
+/**
+ * Clamps a decision request timeout to whole seconds within 5..300; invalid
+ * values fall back to the 30s default.
+ */
+function decisionTimeoutSeconds(value) {
+    if (!Number.isSafeInteger(value)) return 30;
+    return Math.min(300, Math.max(5, value));
+}
+
+/**
+ * Resolves how and where the decision request is sent, based on the decision
+ * connection's base URL:
+ * - base URL ending in /systemone or /decisions (auto): that endpoint directly,
+ *   used by decision models like Jev on OpenRouter or NanoGPT
+ * - mode 'decisions'/'systemone': {baseUrl}/decisions or {baseUrl}/systemone
+ * - mode 'chat' (default): {baseUrl}/chat/completions (OpenAI-compatible)
+ */
+function resolveDecisionEndpoint() {
+    const { baseUrl } = getDecisionConnection();
+    const modeSetting = settings.decisionApiMode || 'auto';
+    if (!baseUrl) return { mode: 'chat', url: null };
+    if (/\/systemone$/i.test(baseUrl)) return { mode: 'systemone', url: baseUrl };
+    if (/\/decisions$/i.test(baseUrl)) return { mode: 'decisions', url: baseUrl };
+    if (modeSetting === 'decisions' || modeSetting === 'systemone') {
+        return { mode: modeSetting, url: `${baseUrl}/${modeSetting}` };
+    }
+    return { mode: 'chat', url: `${baseUrl}/chat/completions` };
+}
+
+/**
+ * Builds the decision question messages (system + user) for chat mode.
+ */
+function buildDecisionMessages(characterName, existingStem, updateContent) {
+    const userPrompt = [
+        `Character: ${characterName}`,
+        '',
+        'Existing character (stem):',
+        existingStem || '(none)',
+        '',
+        'Proposed update:',
+        updateContent,
+        '',
+        'Does the proposed update add at least one new, non-contradicting fact about the character that is not already present in the existing character stem? Answer only with YES or NO.',
+    ].join('\n');
+    return [
+        { role: 'system', content: DECISION_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+    ];
+}
+
+/**
+ * Only an explicit YES confirms; anything else counts as "not confirmed".
+ */
+function parseDecisionAnswer(content) {
+    return /^\s*yes\b/i.test(String(content ?? ''));
+}
+
+/**
+ * Builds the typed-question payload for the Decisions/System One APIs.
+ * Two atomic "noul" questions are asked (one judgment each); the update is
+ * confirmed only if every answer reaches the threshold. Both APIs accept
+ * `criteria` with `true`/`false` descriptions. System One takes `state` as an
+ * object, Decisions (NanoGPT format) as a string with labeled sections; the
+ * labels use the same field names the instructions reference.
+ */
+function buildDecisionsPayload(mode, characterName, existingStem, updateContent) {
+    const questions = {};
+    for (const question of DECISION_QUESTIONS) {
+        questions[question.key] = {
+            type: 'noul',
+            instructions: question.instructions,
+            criteria: { true: question.criteria.true, false: question.criteria.false },
+        };
+    }
+    const payload = {
+        questions,
+        state: mode === 'systemone'
+            ? {
+                character: characterName,
+                existing_stem: existingStem || '(none)',
+                proposed_update: updateContent,
+            }
+            : [
+                `character: ${characterName}`,
+                '',
+                'existing_stem:',
+                existingStem || '(none)',
+                '',
+                'proposed_update:',
+                updateContent,
+            ].join('\n'),
+    };
+    const model = getDecisionConnection().model;
+    if (model) payload.model = model;
+    return payload;
+}
+
+/**
+ * Parses a Decisions/System One response: each question's `noul` is the
+ * probability that the statement holds; the update is confirmed only if
+ * every question reaches the threshold. The reported `noul` is the minimum
+ * (the binding question); `nouls` holds the per-question values.
+ */
+function parseDecisionsResponse(json) {
+    const threshold = typeof settings.decisionNoulThreshold === 'number'
+        && settings.decisionNoulThreshold >= 0 && settings.decisionNoulThreshold <= 1
+        ? settings.decisionNoulThreshold : 0.5;
+    const answers = json?.answers || {};
+    const nouls = {};
+    for (const question of DECISION_QUESTIONS) {
+        const value = answers[question.key]?.noul;
+        nouls[question.key] = typeof value === 'number' ? value : null;
+    }
+    const values = DECISION_QUESTIONS.map(question => nouls[question.key]).filter(value => value !== null);
+    const noul = values.length === DECISION_QUESTIONS.length ? Math.min(...values) : null;
+    return {
+        raw: JSON.stringify(json ?? null),
+        noul,
+        nouls,
+        confirmed: noul !== null && noul >= threshold,
+    };
+}
+
+/**
+ * POSTs a JSON body to the decision endpoint and returns the parsed JSON.
+ * The request is aborted after the configured timeout; a timeout throws an
+ * Error naming the timeout (the caller treats it like any other error).
+ */
+async function postDecisionRequest(url, body) {
+    const { apiKey } = getDecisionConnection();
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const timeoutSeconds = decisionTimeoutSeconds(settings.decisionTimeoutSeconds);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && typeof setTimeout === 'function'
+        ? setTimeout(() => controller.abort(), timeoutSeconds * 1000)
+        : null;
+    try {
+        const response = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: controller?.signal,
+        });
+        const json = await response.json().catch(() => null);
+        if (controller?.signal?.aborted) {
+            throw new Error(`Decision request timed out after ${timeoutSeconds}s (${url})`);
+        }
+        if (!response.ok || json?.error) {
+            const message = String(json?.error?.message || `HTTP ${response.status}`);
+            const authHint = (response.status === 401 || response.status === 403)
+                ? ' (check the API key in the decision connection)'
+                : '';
+            throw new Error(`${message}${authHint}`);
+        }
+        return json;
+    } catch (error) {
+        if (error?.name === 'AbortError') {
+            throw new Error(`Decision request timed out after ${timeoutSeconds}s (${url})`);
+        }
+        throw error;
+    } finally {
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    }
+}
+
+/**
+ * Sends one decision request through the extension's own decision connection
+ * and returns the raw answer plus the parsed decision. Shared by the update
+ * gating and the manual test hook.
+ */
+async function sendDecisionRequest(characterName, existingStem, updateContent) {
+    const endpoint = resolveDecisionEndpoint();
+    if (!endpoint.url) {
+        throw new Error('No base URL configured for the decision model (set it in the extension settings)');
+    }
+    // Cap the stem in the prompt; the decision log keeps the full stem.
+    const stemForPrompt = truncateStemForPrompt(existingStem);
+    if (endpoint.mode === 'chat') {
+        const maxTokens = Number.isSafeInteger(settings.decisionMaxTokens) && settings.decisionMaxTokens > 0
+            ? settings.decisionMaxTokens : 512;
+        const body = {
+            messages: buildDecisionMessages(characterName, stemForPrompt, updateContent),
+            max_tokens: maxTokens,
+        };
+        const model = getDecisionConnection().model;
+        if (model) body.model = model;
+        const json = await postDecisionRequest(endpoint.url, body);
+        const content = json?.choices?.[0]?.message?.content ?? '';
+        return { mode: 'chat', url: endpoint.url, raw: String(content), confirmed: parseDecisionAnswer(content) };
+    }
+
+    const body = buildDecisionsPayload(endpoint.mode, characterName, stemForPrompt, updateContent);
+    const json = await postDecisionRequest(endpoint.url, body);
+    return { mode: endpoint.mode, url: endpoint.url, ...parseDecisionsResponse(json) };
+}
+
+/**
+ * Asks the decision LLM whether the update is a relevant extension of the
+ * existing character stem. Only an explicit confirmation activates the entry;
+ * errors and missing configuration count as "not confirmed".
+ */
+async function askDecisionModel(characterName, existingStem, updateContent) {
+    const logEntry = {
+        timestamp: Date.now(),
+        kind: 'update',
+        characterName,
+        stem: existingStem,
+        update: updateContent,
+    };
+    if (!getDecisionConnection().baseUrl) {
+        console.warn(`[${MODULE_NAME}] Decision model enabled but no base URL is configured`);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('Decision model is enabled but no connection is configured (set Base URL, Model, API key). The update entry stays deactivated.', MODULE_NAME);
+        }
+        recordDecisionLog({ ...logEntry, mode: null, url: null, raw: '', confirmed: false, error: 'No decision connection configured (base URL missing)' });
+        return false;
+    }
+
+    try {
+        const result = await sendDecisionRequest(characterName, existingStem, updateContent);
+        console.log(`[${MODULE_NAME}] Decision model (${result.mode}) for '${characterName}': ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 120)})`);
+        recordDecisionLog({ ...logEntry, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, nouls: result.nouls ?? null, confirmed: result.confirmed });
+        return result.confirmed;
+    } catch (error) {
+        const message = formatDecisionError(error);
+        console.error(`[${MODULE_NAME}] Decision model request failed: ${message}`, error);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning(`The decision model request failed (${message}). The update entry stays deactivated.`, MODULE_NAME);
+        }
+        const endpoint = resolveDecisionEndpoint();
+        recordDecisionLog({ ...logEntry, mode: endpoint.mode, url: endpoint.url, raw: '', confirmed: false, error: message });
+        return false;
+    }
+}
+
+// Shown when a decision request fails, to make misconfiguration (wrong base
+// URL, model, API key) obvious from the test button.
+const DECISION_ERROR_HINT = 'Check the decision connection above: Base URL, Model and API key. '
+    + 'In chat mode "/chat/completions" is appended to the base URL automatically '
+    + '(e.g. use https://openrouter.ai/api/v1). Decision models (e.g. Jev/System One, Decisions API on '
+    + 'OpenRouter/NanoGPT) are called directly at "/api/v1/systemone" or "/api/v1/decisions" — set the '
+    + 'base URL to the API root or to the endpoint itself, and pick the matching API mode.';
+
+/**
+ * Manual test hook for the decision model: sends a sample relevance question
+ * through the extension's own decision connection and shows the raw answer
+ * plus the parsed decision. Returns a result object for tests.
+ */
+async function testDecisionModel() {
+    const connection = getDecisionConnection();
+    const endpoint = resolveDecisionEndpoint();
+    const connectionInfo = {
+        baseUrl: connection.baseUrl || null,
+        model: connection.model || null,
+        hasApiKey: !!connection.apiKey,
+    };
+    if (!connection.baseUrl) {
+        const error = 'No decision connection configured (set Base URL, Model and API key in the settings above).';
+        console.warn(`[${MODULE_NAME}] Decision model test failed: ${error}`);
+        if (typeof toastr !== 'undefined') toastr.error(error, MODULE_NAME);
+        return { ok: false, error, ...connectionInfo, mode: endpoint.mode, url: endpoint.url };
+    }
+
+    const sampleStem = 'Name: Test Dummy\nRole: test subject\nDescription: A sample character used only to test the decision model.';
+    const sampleUpdate = '<npc_update name="Test Dummy">Test Dummy learns a completely new skill.</npc_update>';
+
+    const connectionLine = `<p><b>Base URL:</b> ${escapeHtml(connection.baseUrl)}`
+        + `${connection.model ? ` — <b>Model:</b> ${escapeHtml(connection.model)}` : ''}`
+        + ` — <b>API key:</b> ${connection.apiKey ? 'set' : 'missing'}</p>`
+        + `<p><b>Mode:</b> ${escapeHtml(endpoint.mode)}${endpoint.url ? ` — <b>Endpoint:</b> ${escapeHtml(endpoint.url)}` : ''}</p>`;
+
+    try {
+        const result = await sendDecisionRequest('Test Dummy', sampleStem, sampleUpdate);
+        console.log(`[${MODULE_NAME}] Decision model test (${result.mode} ${result.url}): ${result.confirmed ? 'YES' : 'NO'} (raw: ${result.raw.slice(0, 200)})`);
+        recordDecisionLog({
+            timestamp: Date.now(),
+            kind: 'test',
+            characterName: 'Test Dummy',
+            stem: sampleStem,
+            update: sampleUpdate,
+            mode: result.mode,
+            url: result.url,
+            raw: result.raw,
+            noul: result.noul ?? null,
+            nouls: result.nouls ?? null,
+            confirmed: result.confirmed,
+        });
+        if (typeof toastr !== 'undefined') {
+            toastr.info(`Decision model answered ${result.confirmed ? 'YES' : 'NO'}.`, MODULE_NAME, { timeOut: 8000 });
+        }
+        await callGenericPopup(
+            `<h3>Decision model test</h3>`
+            + connectionLine
+            + `<p><b>Parsed answer:</b> ${result.confirmed ? 'YES (would activate an update entry)' : 'NO (entry would stay deactivated)'}`
+            + (typeof result.noul === 'number' ? ` — noul ${result.noul}` : '') + `</p>`
+            + `<p><b>Raw response:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(result.raw)}</pre>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return { ok: true, ...connectionInfo, mode: result.mode, url: result.url, raw: result.raw, noul: result.noul ?? null, nouls: result.nouls ?? null, confirmed: result.confirmed };
+    } catch (error) {
+        const message = formatDecisionError(error);
+        console.error(`[${MODULE_NAME}] Decision model test request failed: ${message}`, error);
+        recordDecisionLog({
+            timestamp: Date.now(),
+            kind: 'test',
+            characterName: 'Test Dummy',
+            stem: sampleStem,
+            update: sampleUpdate,
+            mode: endpoint.mode,
+            url: endpoint.url,
+            raw: '',
+            confirmed: false,
+            error: message,
+        });
+        if (typeof toastr !== 'undefined') toastr.error(`Decision model test failed: ${message}`, MODULE_NAME);
+        await callGenericPopup(
+            `<h3>Decision model test failed</h3>`
+            + connectionLine
+            + `<p><b>Error:</b></p><pre style="white-space:pre-wrap;max-height:200px;overflow:auto">${escapeHtml(message)}</pre>`
+            + `<p><small>${escapeHtml(DECISION_ERROR_HINT)}</small></p>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return { ok: false, error: message, hint: DECISION_ERROR_HINT, ...connectionInfo, mode: endpoint.mode, url: endpoint.url };
+    }
+}
+
+/**
+ * Records a captured entry in the recent-entries log (newest first, capped).
+ */
+function recordRecentEntry(entry) {
+    if (!Array.isArray(settings.recentEntries)) settings.recentEntries = [];
+    settings.recentEntries.unshift(entry);
+    if (settings.recentEntries.length > MAX_RECENT_ENTRIES) {
+        settings.recentEntries.length = MAX_RECENT_ENTRIES;
+    }
+    saveSettings();
+}
+
+/**
+ * Updates the disabled flag of a logged recent entry after a lorebook change.
+ */
+function updateRecentEntryState(worldName, uid, disabled) {
+    const entry = (Array.isArray(settings.recentEntries) ? settings.recentEntries : [])
+        .find(item => item.worldName === worldName && item.uid === uid);
+    if (entry) {
+        entry.disabled = !!disabled;
+        saveSettings();
+    }
+}
+
+/**
+ * Removes an entry from the recent-entries log.
+ */
+function removeRecentEntry(worldName, uid) {
+    if (!Array.isArray(settings.recentEntries)) return;
+    settings.recentEntries = settings.recentEntries.filter(item => !(item.worldName === worldName && item.uid === uid));
+    saveSettings();
+}
+
+/**
+ * Deactivates or activates a lorebook entry directly (kill switch semantics:
+ * toggle `disable` and save).
+ */
+async function setRecentEntryDisabled(worldName, uid, disabled) {
+    return queueWorldWrite(worldName, async () => {
+        try {
+            const worldData = structuredClone(await loadWorldInfo(worldName));
+            const entry = worldData?.entries?.[uid];
+            if (!entry) return false;
+            entry.disable = !!disabled;
+            await saveWorldInfo(worldName, worldData, true);
+            updateRecentEntryState(worldName, uid, entry.disable);
+            updateWorldInfoList();
+            console.log(`[${MODULE_NAME}] Entry ${uid} in '${worldName}' ${entry.disable ? 'deactivated' : 'activated'}`);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to ${disabled ? 'deactivate' : 'activate'} entry ${uid} in '${worldName}':`, error);
+            return false;
+        }
+    });
+}
+
+/**
+ * Deletes a lorebook entry directly and drops it from the recent-entries log.
+ */
+async function deleteRecentEntry(worldName, uid) {
+    return queueWorldWrite(worldName, async () => {
+        try {
+            const worldData = structuredClone(await loadWorldInfo(worldName));
+            if (!worldData) return false;
+            const deleted = await deleteWorldInfoEntry(worldData, uid, { silent: true });
+            if (!deleted) return false;
+            await saveWorldInfo(worldName, worldData, true);
+            removeRecentEntry(worldName, uid);
+            updateWorldInfoList();
+            console.log(`[${MODULE_NAME}] Deleted entry ${uid} from '${worldName}'`);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to delete entry ${uid} from '${worldName}':`, error);
+            return false;
+        }
+    });
+}
+
+
+/**
+ * The captured recent entries (newest first).
+ */
+function getRecentEntries() {
+    return Array.isArray(settings.recentEntries) ? settings.recentEntries : [];
+}
+
+/**
+ * Shared styles for the standalone windows (they have no SillyTavern CSS).
+ */
+const WINDOW_CSS = `
+body { font-family: sans-serif; background: #1e1f24; color: #dcddde; margin: 0; padding: 16px; }
+h1 { font-size: 18px; margin: 0 0 12px; }
+h2 { font-size: 15px; margin: 0 0 8px; }
+.entry { background: #2b2d33; border: 1px solid #3c3f47; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }
+.entry .meta { color: #9fa3ad; font-size: 12px; margin-top: 4px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: bold; }
+.badge.character { background: #2d4a2d; color: #9fe8a9; }
+.badge.update { background: #2d3a4a; color: #9ec8f0; }
+.badge.yes { background: #2d4a2d; color: #9fe8a9; }
+.badge.no { background: #4a2d2d; color: #f09e9e; }
+.badge.deactivated { background: #4a2d2d; color: #f09e9e; }
+pre { white-space: pre-wrap; word-break: break-word; background: #232428; padding: 8px; border-radius: 4px; max-height: 220px; overflow: auto; font-size: 12px; }
+details { margin-top: 6px; font-size: 12px; color: #9fa3ad; }
+button { background: #4e5058; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; margin-right: 6px; cursor: pointer; font-size: 12px; }
+button:hover { background: #5d606a; }
+button.danger { background: #7a3030; }
+.empty { color: #9fa3ad; }
+.toolbar { margin-bottom: 12px; }
+`;
+
+function formatLogTime(timestamp) {
+    const date = new Date(Number(timestamp) || Date.now());
+    return date.toLocaleString();
+}
+
+/**
+ * Rows for the recent-entries (history) list.
+ */
+function renderRecentEntriesRows(entries) {
+    if (!entries.length) return '<p class="empty">No entries captured yet.</p>';
+    return entries.map((entry, index) => `
+<div class="entry" data-index="${index}">
+    <div>
+        <span class="badge ${entry.kind === 'update' ? 'update' : 'character'}">${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</span>
+        <b>${escapeHtml(entry.characterName || '')}</b> — ${escapeHtml(entry.comment || '')}
+        ${entry.disabled ? '<span class="badge deactivated">deactivated</span>' : ''}
+    </div>
+    <div class="meta">${escapeHtml(entry.worldName || '')} · uid ${escapeHtml(String(entry.uid))} · ${escapeHtml(formatLogTime(entry.timestamp))}</div>
+    <div class="meta">${escapeHtml(entry.preview || '')}</div>
+    <div style="margin-top:6px">
+        <button class="char-saver-recent-toggle" data-index="${index}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
+        <button class="danger char-saver-recent-delete" data-index="${index}">Delete</button>
+    </div>
+</div>`).join('');
+}
+
+/**
+ * Full standalone document for the history window.
+ */
+function buildRecentEntriesDocument(entries) {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – History</title><style>${WINDOW_CSS}</style></head>`
+        + `<body><h1>Character Saver – History</h1>`
+        + `<div class="toolbar"><small>Last captured character and update entries (newest first). Deactivate/activate or delete them directly in the lorebook.</small></div>`
+        + `<div id="char-saver-recent-list">${renderRecentEntriesRows(entries)}</div>`
+        + `</body></html>`;
+}
+
+/**
+ * Opens a standalone window and writes the given HTML document into it.
+ * Returns the window, or null when blocked (popup blocker).
+ */
+function openHtmlWindow(windowName, html) {
+    if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
+    const win = window.open('', windowName, 'width=820,height=720');
+    if (!win || !win.document) return null;
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+    if (typeof win.focus === 'function') win.focus();
+    return win;
+}
+
+/**
+ * Rewrites and rewires the history window after a lorebook change.
+ */
+function rerenderRecentEntriesWindow(win) {
+    win.document.open();
+    win.document.write(buildRecentEntriesDocument(getRecentEntries()));
+    win.document.close();
+    wireRecentEntriesButtons(win);
+}
+
+function wireRecentEntriesButtons(win) {
+    const doc = win.document;
+    const buttons = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('button[data-index]') : [];
+    for (const button of buttons) {
+        button.addEventListener('click', async () => {
+            const entry = getRecentEntries()[Number(button.dataset.index)];
+            if (!entry) return;
+            if (button.classList.contains('char-saver-recent-delete')) {
+                const confirmed = await callGenericPopup(
+                    `Delete the lorebook entry "${entry.comment || entry.uid}" from "${entry.worldName}"?`,
+                    POPUP_TYPE.CONFIRM,
+                    '',
+                    { okButton: 'Delete' }
+                );
+                if (!confirmed) return;
+                await deleteRecentEntry(entry.worldName, entry.uid);
+            } else {
+                await setRecentEntryDisabled(entry.worldName, entry.uid, !entry.disabled);
+            }
+            rerenderRecentEntriesWindow(win);
+        });
+    }
+}
+
+/**
+ * Opens the history (recent entries) in a new window. Falls back to a large
+ * in-app popup when the window is blocked.
+ */
+function openRecentEntriesWindow() {
+    const entries = getRecentEntries();
+    const win = openHtmlWindow('charSaverRecentEntries', buildRecentEntriesDocument(entries));
+    if (!win) {
+        callGenericPopup(
+            `<div class="char-saver-recent-popup"><h2>Character Saver – History</h2>${renderRecentEntriesRows(entries)}</div>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return null;
+    }
+    wireRecentEntriesButtons(win);
+    return win;
+}
+
+// Maximum number of decision-log entries kept.
+const MAX_DECISION_LOG_ENTRIES = 50;
+
+/**
+ * The decision log (newest first).
+ */
+function getDecisionLog() {
+    return Array.isArray(settings.decisionLog) ? settings.decisionLog : [];
+}
+
+/**
+ * Records one decision request/answer in the decision log (capped).
+ */
+function recordDecisionLog(entry) {
+    if (!Array.isArray(settings.decisionLog)) settings.decisionLog = [];
+    settings.decisionLog.unshift(entry);
+    if (settings.decisionLog.length > MAX_DECISION_LOG_ENTRIES) {
+        settings.decisionLog.length = MAX_DECISION_LOG_ENTRIES;
+    }
+    saveSettings();
+}
+
+/**
+ * Clears the decision log.
+ */
+function clearDecisionLog() {
+    settings.decisionLog = [];
+    saveSettings();
+}
+
+/**
+ * Rows for the decision-log list, shared by the standalone window and the
+ * in-app fallback popup.
+ */
+function renderDecisionLogRows(entries) {
+    if (!entries.length) return '<p class="empty">No decision requests recorded yet.</p>';
+    return entries.map((entry, index) => `
+<div class="entry" data-index="${index}">
+    <div>
+        <span class="badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
+        <b>${escapeHtml(entry.characterName || '')}</b>
+        <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
+    </div>
+    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${key} ${value === null ? 'n/a' : value}`).join(' · ')}` : ''}</div>
+    ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
+    <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
+    <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
+    <details><summary>Sent update</summary><pre>${escapeHtml(entry.update || '')}</pre></details>
+</div>`).join('');
+}
+
+/**
+ * Full standalone document for the decision-log window.
+ */
+function buildDecisionLogDocument(entries) {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – Decision Log</title><style>${WINDOW_CSS}</style></head>`
+        + `<body><h1>Character Saver – Decision Log</h1>`
+        + `<div class="toolbar"><button id="char-saver-clear-decision-log">Clear log</button><small>Every decision-model request with the sent data, raw answer and the resulting activation decision (newest first).</small></div>`
+        + `<div id="char-saver-decision-log">${renderDecisionLogRows(entries)}</div>`
+        + `</body></html>`;
+}
+
+/**
+ * Opens the decision log in a new window (fallback: large in-app popup).
+ */
+function openDecisionLogWindow() {
+    const entries = getDecisionLog();
+    const html = buildDecisionLogDocument(entries);
+    const win = openHtmlWindow('charSaverDecisionLog', html);
+    if (!win) {
+        callGenericPopup(
+            `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${renderDecisionLogRows(entries)}</div>`,
+            POPUP_TYPE.TEXT,
+            '',
+            { wide: true, large: true, okButton: 'Close' }
+        );
+        return null;
+    }
+    const clearButton = win.document.getElementById?.('char-saver-clear-decision-log');
+    if (clearButton) {
+        clearButton.addEventListener('click', () => {
+            clearDecisionLog();
+            win.document.open();
+            win.document.write(buildDecisionLogDocument(getDecisionLog()));
+            win.document.close();
+        });
+    }
+    return win;
+}
+
 /**
  * Gets or creates the lorebook used for saving characters.
  */
@@ -796,6 +1861,13 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     if (configuredWorldName && world_names.includes(configuredWorldName)) {
         activateConfiguredLorebook();
         return configuredWorldName;
+    }
+
+    // A declined creation is remembered per chat; do not ask again on every
+    // message. Selecting a lorebook in the settings clears the decline.
+    if (isLorebookAskDeclined()) {
+        console.log(`[${MODULE_NAME}] Lorebook creation declined for this chat, not asking again`);
+        return null;
     }
 
     const selection = createLorebookSelectionContext();
@@ -813,7 +1885,14 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     if (!processing.canProcess() || !selection.isCurrent()) return null;
 
     if (!confirm) {
-        console.log(`[${MODULE_NAME}] User cancelled lorebook creation`);
+        declineLorebookAsk();
+        if (typeof toastr !== 'undefined') {
+            toastr.info(
+                'No lorebook set. Character blocks stay in the messages; select a lorebook in the extension settings to enable saving.',
+                MODULE_NAME,
+                { timeOut: 8000, preventDuplicates: true }
+            );
+        }
         return null;
     }
 
@@ -823,17 +1902,35 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     const now = new Date();
     const dateStr = now.toISOString().slice(0, 10);
     const timeStr = now.toTimeString().slice(0, 5); // HH:MM
-    const newWorldName = sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
-    if (!newWorldName) {
+    const baseName = sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
+    if (!baseName) {
         console.error(`[${MODULE_NAME}] Could not build a valid lorebook name`);
         return null;
     }
 
+    // A book created in the same minute (or a case-insensitive collision)
+    // gets a numeric suffix instead of failing the whole save.
+    const candidates = [baseName];
+    for (let attempt = 2; attempt <= 5; attempt++) {
+        candidates.push(`${baseName} ${attempt}`);
+    }
+    const taken = candidate => world_names.some(existing => existing.toLowerCase() === candidate.toLowerCase());
+
     try {
-        const created = await createAndSelectLorebook(newWorldName, selection);
-        // A completed creation stays selected when paused, while entry writes
-        // and delimiter cleanup remain cancelled by the processing context.
-        return processing.canProcess() ? created : null;
+        for (const candidate of candidates) {
+            if (taken(candidate)) continue;
+            const created = await createAndSelectLorebook(candidate, selection);
+            if (created) {
+                // A completed creation stays selected when paused, while entry
+                // writes and delimiter cleanup remain cancelled by the
+                // processing context.
+                return processing.canProcess() ? created : null;
+            }
+            // A refused creation cannot be retried once the target changed.
+            if (!selection.isCurrent()) break;
+        }
+        console.warn(`[${MODULE_NAME}] Could not create a lorebook (no free name)`);
+        return null;
     } catch (error) {
         console.error(`[${MODULE_NAME}] Failed to create World Info:`, error);
         return null;
@@ -903,6 +2000,13 @@ async function createLorebookEntry(worldName, characterName, description, proces
                 return false;
             }
 
+            // Word-identical entries are not taken over; the block still counts
+            // as processed because its content is already stored.
+            if (isDuplicateContent(worldData, description)) {
+                console.log(`[${MODULE_NAME}] Skipping word-identical entry for '${characterName}' (already stored in '${worldName}')`);
+                return true;
+            }
+
             console.log(`[${MODULE_NAME}] World Info loaded, entries before:`, Object.keys(worldData.entries || {}).length);
 
             const duplicateEntry = Object.values(worldData.entries || {})
@@ -957,6 +2061,16 @@ async function createLorebookEntry(worldName, characterName, description, proces
 
             await saveWorldInfo(worldName, worldData, true);
 
+            recordRecentEntry({
+                worldName,
+                uid: newEntry.uid,
+                kind: 'character',
+                characterName,
+                comment: newEntry.comment,
+                preview: previewText(description),
+                disabled: !!newEntry.disable,
+            });
+
             console.log(`[${MODULE_NAME}] World Info saved successfully for: ${characterName}`);
             return true;
         } catch (error) {
@@ -997,38 +2111,59 @@ function nextUpdateNumber(worldData, worldName, characterName) {
 
 /**
  * Creates a numbered update entry or appends to the unnumbered entry.
+ * The write is serialized through the lorebook's write queue; the
+ * decision-model request runs outside the queue so a slow answer does not
+ * block other writes (history actions, other entries). Activation re-enters
+ * the queue with fresh data.
  */
 async function createOrUpdateLorebookEntry(worldName, characterName, updateContent, processing = createProcessingContext()) {
     const separateUpdates = settings.separateUpdateEntries === true;
-    return queueWorldWrite(worldName, async () => {
+    const decisionMode = settings.useDecisionModel === true;
+
+    // Phase 1 (serialized): duplicate checks and the write itself, saved
+    // deactivated when the decision model reviews it.
+    const saved = await queueWorldWrite(worldName, async () => {
         try {
-            if (!processing.canProcess()) return false;
+            if (!processing.canProcess()) return null;
             console.log(`[${MODULE_NAME}] Creating/updating entry for '${characterName}' in World Info: '${worldName}'`);
 
             const worldData = structuredClone(await loadWorldInfo(worldName));
 
-            if (!processing.canProcess()) return false;
+            if (!processing.canProcess()) return null;
 
             if (!worldData) {
                 console.error(`[${MODULE_NAME}] Failed to load World Info: ${worldName}`);
-                return false;
+                return null;
+            }
+
+            // Word-identical updates are not taken over; the block still counts
+            // as processed because its content is already stored.
+            if (isDuplicateUpdate(worldData, characterName, updateContent)) {
+                console.log(`[${MODULE_NAME}] Skipping word-identical update for '${characterName}' (already stored in '${worldName}')`);
+                return { duplicate: true };
             }
 
             const duplicateUpdate = findUpdateEntries(worldData, characterName)
                 .find(entry => contentContainsBlock(entry.content, updateContent));
             if (duplicateUpdate) {
                 console.log(`[${MODULE_NAME}] Identical update already stored for '${characterName}', skipping`);
-                return true;
+                return { duplicate: true };
             }
 
+            // Capture the stem before this update is written, so the decision
+            // question compares against the pre-existing character only.
+            const existingStem = decisionMode ? findCharacterStem(worldData, characterName) : '';
             const number = separateUpdates ? nextUpdateNumber(worldData, worldName, characterName) : null;
             const existingEntry = separateUpdates ? null : findUpdateEntry(worldData, characterName);
 
+            let targetEntry;
             if (existingEntry) {
                 // Append to existing entry
                 existingEntry.constant = false;
                 existingEntry.vectorized = true;
+                if (decisionMode) existingEntry.disable = true;
                 existingEntry.content += '\n' + updateContent;
+                targetEntry = existingEntry;
                 console.log(`[${MODULE_NAME}] Appended to existing update entry for '${characterName}'`);
             } else {
                 // Create new entry
@@ -1044,6 +2179,8 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 newEntry.depth = 4;
                 newEntry.probability = 100;
                 newEntry.position = 0;
+                if (decisionMode) newEntry.disable = true;
+                targetEntry = newEntry;
                 console.log(`[${MODULE_NAME}] Created new update entry for '${characterName}'`);
             }
 
@@ -1055,19 +2192,94 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 settings.updateEntryCounters.push({ worldName, characterName, lastNumber: number });
                 saveSettings();
             }
-            console.log(`[${MODULE_NAME}] World Info saved successfully for update: ${characterName}`);
-            return true;
+
+            return { uid: targetEntry.uid, comment: targetEntry.comment, number, stem: existingStem };
         } catch (error) {
             console.error(`[${MODULE_NAME}] Error creating/updating lorebook entry:`, error);
+            return null;
+        }
+    });
+
+    // A failed write leaves the block for retry; duplicates count as processed.
+    if (!saved) return false;
+    if (saved.duplicate) return true;
+
+    // Phase 2 (outside the write queue): the decision model gates activation.
+    let activated = !decisionMode;
+    if (decisionMode && processing.canProcess()) {
+        const confirmed = await askDecisionModel(
+            characterName,
+            saved.stem,
+            updateContent
+        );
+        if (confirmed && processing.canProcess()) {
+            activated = await activateUpdateEntry(worldName, characterName, updateContent, saved.number, processing);
+        }
+    }
+
+    recordRecentEntry({
+        worldName,
+        uid: saved.uid,
+        kind: 'update',
+        characterName,
+        comment: saved.comment,
+        preview: previewText(updateContent),
+        disabled: !activated,
+    });
+
+    console.log(`[${MODULE_NAME}] World Info saved successfully for update: ${characterName}`);
+    return true;
+}
+
+/**
+ * Activates a saved update entry after the decision model confirmed it.
+ * Re-enters the write queue with fresh data. In append mode the shared entry
+ * is only activated while this update is still its latest chunk: a sibling
+ * update saved in the meantime governs the entry's state, matching the
+ * sequential behavior.
+ */
+async function activateUpdateEntry(worldName, characterName, updateContent, number, processing) {
+    const separateUpdates = settings.separateUpdateEntries === true;
+    return queueWorldWrite(worldName, async () => {
+        try {
+            if (!processing.canProcess()) return false;
+            const freshData = structuredClone(await loadWorldInfo(worldName));
+            const freshEntry = freshData && separateUpdates
+                ? Object.values(freshData.entries || {}).find(entry => entry.comment === `Update ${characterName} #${number}`)
+                : freshData && findUpdateEntry(freshData, characterName);
+            if (!freshEntry) return false;
+            if (!separateUpdates && !String(freshEntry.content || '').endsWith(updateContent)) {
+                console.log(`[${MODULE_NAME}] A later update governs the shared entry for '${characterName}'; leaving it deactivated`);
+                return false;
+            }
+            freshEntry.disable = false;
+            await saveWorldInfo(worldName, freshData, true);
+            return true;
+        } catch (error) {
+            console.error(`[${MODULE_NAME}] Failed to activate update entry for '${characterName}':`, error);
             return false;
         }
     });
 }
 
 /**
+ * Resolves the lorebook for one message, but only asks for a new one when the
+ * message actually contains delimiter blocks. The world is resolved once for
+ * both processing paths, so a declined creation asks at most once per message.
+ */
+async function resolveWorldNameForContent(messageContent, processing) {
+    if (!processing.canProcess()) return { hadBlocks: false, worldName: null };
+    const hadBlocks = detectCharacterBlocks(messageContent).length > 0
+        || detectUpdateBlocks(messageContent).length > 0;
+    if (!hadBlocks) return { hadBlocks: false, worldName: null };
+    const worldName = await getOrCreateWorldInfoName(processing);
+    return { hadBlocks: true, worldName: worldName || null };
+}
+
+/**
  * Processes a newly received message for character introductions
  */
-async function processMessage(messageId, processing = createProcessingContext()) {
+async function processMessage(messageId, processing = createProcessingContext(), worldName = undefined) {
     try {
         if (!processing.canProcess()) {
             console.log(`[${MODULE_NAME}] Paused for this chat, skipping message processing`);
@@ -1086,18 +2298,19 @@ async function processMessage(messageId, processing = createProcessingContext())
             return;
         }
 
-        const worldName = await getOrCreateWorldInfoName(processing);
-
-        if (!processing.canProcess()) return;
-
-        if (!worldName) {
-            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
+        const characterBlocks = detectCharacterBlocks(messageContent);
+        if (characterBlocks.length === 0) {
             return;
         }
 
-        const characterBlocks = detectCharacterBlocks(messageContent);
+        // The event path resolves the lorebook once for the whole message;
+        // standalone calls resolve it themselves as before.
+        const targetWorld = worldName !== undefined ? worldName : await getOrCreateWorldInfoName(processing);
 
-        if (characterBlocks.length === 0) {
+        if (!processing.canProcess()) return;
+
+        if (!targetWorld) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
             return;
         }
 
@@ -1105,6 +2318,7 @@ async function processMessage(messageId, processing = createProcessingContext())
 
         const createdCharacters = [];
         let remainingMessage = messageContent;
+        let failedBlocks = 0;
 
         for (const block of characterBlocks) {
             if (!processing.canProcess()) break;
@@ -1112,7 +2326,7 @@ async function processMessage(messageId, processing = createProcessingContext())
 
             if (characterData) {
                 const success = await createLorebookEntry(
-                    worldName,
+                    targetWorld,
                     characterData.name,
                     characterData.description,
                     processing
@@ -1121,7 +2335,11 @@ async function processMessage(messageId, processing = createProcessingContext())
                 if (success) {
                     createdCharacters.push(characterData.name);
                     remainingMessage = remainingMessage.replace(new RegExp(`\\s*${escapeRegExp(block)}\\s*`), '').trim();
+                } else {
+                    failedBlocks++;
                 }
+            } else {
+                failedBlocks++;
             }
         }
 
@@ -1143,6 +2361,16 @@ async function processMessage(messageId, processing = createProcessingContext())
             }
 
             console.log(`[${MODULE_NAME}] Created entries for: ${names}`);
+        }
+
+        // Failed saves leave their blocks in the message for a later retry;
+        // make that visible instead of failing silently.
+        if (failedBlocks > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+            toastr.warning(
+                `Could not save ${failedBlocks} character block(s); they remain in the message.`,
+                `${MODULE_NAME}`,
+                { timeOut: 6000, preventDuplicates: true }
+            );
         }
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing message:`, error);
@@ -1189,7 +2417,7 @@ function splitUpdateBlock(block) {
 /**
  * Processes a newly received message for character progression updates
  */
-async function processUpdates(messageId, processing = createProcessingContext()) {
+async function processUpdates(messageId, processing = createProcessingContext(), worldName = undefined) {
     try {
         if (!processing.canProcess()) {
             console.log(`[${MODULE_NAME}] Paused for this chat, skipping update processing`);
@@ -1208,18 +2436,20 @@ async function processUpdates(messageId, processing = createProcessingContext())
             return;
         }
 
-        const worldName = await getOrCreateWorldInfoName(processing);
-
-        if (!processing.canProcess()) return;
-
-        if (!worldName) {
-            console.warn(`[${MODULE_NAME}] Could not get or create World Info for updates`);
-            return;
-        }
-
         const updateBlocks = detectUpdateBlocks(messageContent);
 
         if (updateBlocks.length === 0) {
+            return;
+        }
+
+        // The event path resolves the lorebook once for the whole message;
+        // standalone calls resolve it themselves as before.
+        const targetWorld = worldName !== undefined ? worldName : await getOrCreateWorldInfoName(processing);
+
+        if (!processing.canProcess()) return;
+
+        if (!targetWorld) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info for updates`);
             return;
         }
 
@@ -1227,6 +2457,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
 
         const updatedCharacters = [];
         let remainingMessage = messageContent;
+        let failedCount = 0;
 
         for (const block of updateBlocks) {
             const parts = splitUpdateBlock(block);
@@ -1236,7 +2467,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
                 const updateData = parseUpdateBlock(part);
 
                 const success = processing.canProcess() && updateData && await createOrUpdateLorebookEntry(
-                    worldName,
+                    targetWorld,
                     updateData.name,
                     updateData.content,
                     processing
@@ -1256,6 +2487,7 @@ async function processUpdates(messageId, processing = createProcessingContext())
                     remainingMessage = remainingMessage.replace(new RegExp(`\\s*${escapeRegExp(block)}\\s*`), '').trim();
                 }
             }
+            failedCount += failedParts.length;
         }
 
         // A save already sent may finish after pausing; remove only its saved parts.
@@ -1280,6 +2512,16 @@ async function processUpdates(messageId, processing = createProcessingContext())
             // Trigger UI refresh after all updates are done
             updateWorldInfoList();
         }
+
+        // Failed saves leave their blocks in the message for a later retry;
+        // make that visible instead of failing silently.
+        if (failedCount > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+            toastr.warning(
+                `Could not save ${failedCount} update block(s); they remain in the message.`,
+                `${MODULE_NAME}`,
+                { timeOut: 6000, preventDuplicates: true }
+            );
+        }
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing updates:`, error);
     }
@@ -1288,19 +2530,27 @@ async function processUpdates(messageId, processing = createProcessingContext())
 // Set up event listener
 eventSource.on(event_types.MESSAGE_RECEIVED, async (chatId, type) => {
     console.log(`[${MODULE_NAME}] MESSAGE_RECEIVED event: chatId=${chatId}, type=${type}`);
-    if (chatId >= 0 && chat[chatId] && !chat[chatId].is_user) {
-        if (processingMessageIds.has(chatId)) {
-            console.log(`[${MODULE_NAME}] Message ${chatId} already being processed, skipping duplicate event`);
+    const message = chatId >= 0 ? chat[chatId] : null;
+    if (!message || message.is_user || message.is_system || !message.mes) return;
+    if (processingMessageIds.has(chatId)) {
+        console.log(`[${MODULE_NAME}] Message ${chatId} already being processed, skipping duplicate event`);
+        return;
+    }
+    processingMessageIds.add(chatId);
+    try {
+        const processing = createProcessingContext();
+        // Resolve the lorebook only when the message actually contains
+        // blocks, and only once for both processing paths.
+        const { hadBlocks, worldName } = await resolveWorldNameForContent(message.mes, processing);
+        if (!hadBlocks) return;
+        if (!worldName) {
+            console.warn(`[${MODULE_NAME}] Could not get or create World Info`);
             return;
         }
-        processingMessageIds.add(chatId);
-        try {
-            const processing = createProcessingContext();
-            await processMessage(chatId, processing);       // Character creation (removes blocks)
-            await processUpdates(chatId, processing);        // Character updates (removes blocks)
-        } finally {
-            processingMessageIds.delete(chatId);
-        }
+        await processMessage(chatId, processing, worldName);     // Character creation (removes blocks)
+        await processUpdates(chatId, processing, worldName);     // Character updates (removes blocks)
+    } finally {
+        processingMessageIds.delete(chatId);
     }
 });
 
@@ -1316,7 +2566,6 @@ if (typeof globalThis !== 'undefined') {
         processMessage,
         detectUpdateBlocks,
         parseUpdateBlock,
-        removeUpdateBlocks,
         findUpdateEntry,
         isPausedForChat,
         setPausedForChat,
@@ -1327,5 +2576,38 @@ if (typeof globalThis !== 'undefined') {
         refreshLorebookSelect,
         createOrUpdateLorebookEntry,
         processUpdates,
+        resolveWorldNameForContent,
+        normalizeForDuplicateCheck,
+        isDuplicateContent,
+        isDuplicateUpdate,
+        isUpdateCommentForCharacter,
+        findCharacterStem,
+        formatDecisionError,
+        getDecisionConnection,
+        resolveDecisionEndpoint,
+        buildDecisionMessages,
+        buildDecisionsPayload,
+        truncateStemForPrompt,
+        parseDecisionAnswer,
+        parseDecisionsResponse,
+        postDecisionRequest,
+        sendDecisionRequest,
+        askDecisionModel,
+        testDecisionModel,
+        recordRecentEntry,
+        deleteRecentEntry,
+        setRecentEntryDisabled,
+        getRecentEntries,
+        renderRecentEntriesRows,
+        buildRecentEntriesDocument,
+        openHtmlWindow,
+        openRecentEntriesWindow,
+        recordDecisionLog,
+        getDecisionLog,
+        clearDecisionLog,
+        renderDecisionLogRows,
+        buildDecisionLogDocument,
+        openDecisionLogWindow,
+        activateUpdateEntry,
     };
 }

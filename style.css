@@ -1,0 +1,23 @@
+/* Layout-only styles for the Character Saver settings panel.
+   Loaded via manifest.json ("css"/"dark_css"); degrades gracefully to
+   SillyTavern's own styles if the file is not picked up. */
+
+/* Visual gap between the collapsible sections. */
+.character_saver_settings .inline-drawer .inline-drawer {
+    margin-bottom: 5px;
+}
+
+/* Keep the History and Decision log shortcuts on one row. */
+.character_saver_settings .char_saver_quick_buttons {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+}
+
+/* Inline warning about delimiter settings that cannot work
+   (empty or overlapping delimiters). */
+.character_saver_settings .char_saver_warning {
+    color: var(--warning, #e6a23c);
+    margin: 5px 0;
+    white-space: pre-line;
+}

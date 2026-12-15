@@ -14,8 +14,10 @@ function setup(customSettings = {}, initialWorlds = {}) {
     const handlers = {};
     const elements = new Map();
     const element = id => {
-        if (!elements.has(id)) elements.set(id, { value: '', checked: false, listeners: {},
-            classList: { toggle() {} },
+        if (!elements.has(id)) elements.set(id, { value: '', checked: false, innerHTML: '', dataset: {}, style: {}, listeners: {},
+            classList: { toggle() {}, contains: () => false },
+            querySelector: () => null,
+            querySelectorAll: () => [],
             addEventListener(type, handler) { this.listeners[type] = handler; } });
         return elements.get(id);
     };
@@ -24,7 +26,47 @@ function setup(customSettings = {}, initialWorlds = {}) {
         document: { querySelector: element, getElementById: element },
         saveSettingsDebounced() { calls.settings++; },
         console: { log() {}, warn() {}, debug() {}, error() {} },
-        extension_settings: { characterSaver: customSettings },
+        extension_settings: {
+            characterSaver: customSettings,
+            connectionManager: {
+                profiles: [{ id: 'p1', name: 'JEV', api: 'custom', model: 'jev-latest', 'api-url': 'https://openrouter.ai/api/v1', 'secret-id': 'sec-1' }],
+                selectedProfile: 'p1',
+            },
+        },
+        POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
+        callGenericPopup: async (...args) => { (context.__popupCalls ||= []).push(args); return true; },
+        window: {
+            open: (...args) => {
+                (context.__windowOpens ||= []).push(args);
+                if (context.__windowBlocked) return null;
+                return context.__fakeWindow;
+            },
+        },
+        fetch: async (url, options) => {
+            (context.__fetchCalls ||= []).push({ url, options });
+            const responder = context.__fetchResponder;
+            if (responder) return responder(url, options);
+            if (String(url).endsWith('/chat/completions')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ choices: [{ message: { content: context.__decisionAnswer ?? 'NO' } }] }),
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ answers: {
+                    on_character: { noul: context.__noulOnCharacter ?? context.__noul ?? 0.9, type: 'noul' },
+                    adds_new_information: { noul: context.__noulNewInfo ?? context.__noul ?? 0.9, type: 'noul' },
+                } }),
+            };
+        },
+        deleteWorldInfoEntry: async (data, uid) => {
+            if (!data || !data.entries || !(uid in data.entries)) return false;
+            delete data.entries[uid];
+            return true;
+        },
         eventSource: { on(type, handler) { handlers[type] = handler; } },
         event_types: { APP_READY: 'ready', CHAT_CHANGED: 'chat', MESSAGE_RECEIVED: 'message' },
         chat: [], chat_metadata: { characterSaverWorld: 'Test', world_info: 'Test' }, METADATA_KEY: 'world_info', name2: 'Hero',
@@ -57,6 +99,16 @@ function setup(customSettings = {}, initialWorlds = {}) {
         saveChatConditional: async () => { calls.chat++; },
         updateWorldInfoList() {},
     });
+    // Fake standalone window: captures written documents, no real buttons.
+    const fakeDoc = {
+        written: '',
+        open() {},
+        write(html) { this.written = String(html); },
+        close() {},
+        querySelectorAll: () => [],
+        getElementById: () => null,
+    };
+    context.__fakeWindow = { document: fakeDoc, focus() {} };
     vm.runInContext(source, context);
     return { api: context.CharacterSaver, context, world: worlds.Test, worlds, calls, element, handlers };
 }
@@ -1063,6 +1115,219 @@ test('failed rollback is reported without modifying the destination chat', async
     assert.equal(warnings.length, 1);
 });
 
+// --- Duplicate detection (word-identical entries are not taken over) --------
+
+test('word-identical character block is not saved twice but is still removed from the message', async () => {
+    const env = setup();
+    const block = wrap('<npc name="Alice">Description.</npc>');
+    env.context.chat.push({ mes: block });
+    await env.api.processMessage(0);
+    assert.equal(env.calls.save, 1);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    env.context.chat.push({ mes: `Intro\n${block}` });
+    await env.api.processMessage(1);
+    assert.equal(env.calls.save, 1);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    assert.equal(env.context.chat[1].mes, 'Intro');
+});
+
+test('whitespace-only differences still count as word-identical duplicates', async () => {
+    const env = setup();
+    assert.equal(env.api.normalizeForDuplicateCheck('  a \n b\tc '), 'a b c');
+    env.world.entries[0] = { uid: 0, comment: 'Update for Alice', content: '<npc_update name="Alice">Line one.\nLine two.</npc_update>' };
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line two.</npc_update>'), true);
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line three.</npc_update>'), false);
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Bob', '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), false);
+    assert.equal(env.api.isDuplicateContent(env.world, 'unrelated'), false);
+    assert.equal(env.api.isDuplicateContent(env.world, '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), true);
+});
+
+test('word-identical update is stored only once and does not advance counters (separate mode)', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const block = wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true);
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(0);
+    env.context.chat.push({ mes: block });
+    await env.api.processUpdates(1);
+    assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1']);
+    assert.equal(env.world.entries[0].content, '<npc_update name="Alice">Learns to fly.</npc_update>');
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[1].mes, '');
+    assert.equal(JSON.stringify(env.context.extension_settings.characterSaver.updateEntryCounters),
+        JSON.stringify([{ worldName: 'Test', characterName: 'Alice', lastNumber: 1 }]));
+});
+
+// --- Decision model via connection profile ----------------------------------
+
+const decisionConn = { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' };
+
+test('decision model YES activates the update entry; prompt contains stem and update', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, false);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    const call = env.context.__fetchCalls[0];
+    assert.equal(call.url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(call.options.headers.Authorization, 'Bearer sk-test-key');
+    const body = JSON.parse(call.options.body);
+    assert.equal(body.model, 'jev-latest');
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[1].content, /Alice stem\./);
+    assert.match(body.messages[1].content, /Learns to fly\./);
+    const recent = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(recent[0].kind, 'update');
+    assert.equal(recent[0].disabled, false);
+});
+
+test('decision model NO, non-YES or API error keeps the update entry deactivated', async () => {
+    for (const answer of ['NO', 'Maybe', 'error']) {
+        const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+        if (answer === 'error') {
+            env.context.__fetchResponder = async () => { throw new Error('api down'); };
+        } else {
+            env.context.__decisionAnswer = answer;
+        }
+        env.context.chat.push({ mes: wrap(`<npc_update name="Alice">Update ${answer}.</npc_update>`, true) });
+        await env.api.processUpdates(0);
+        const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+        assert.equal(updateEntry.disable, true);
+        assert.equal(env.context.extension_settings.characterSaver.recentEntries[0].disabled, true);
+        assert.equal(env.context.chat[0].mes, '');
+    }
+});
+
+test('decision model without a configured connection stays deactivated and makes no request', async () => {
+    const env = setup({ useDecisionModel: true });
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">First.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Base URL/);
+});
+
+test('decision model gates separate numbered update entries individually', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, separateUpdateEntries: true });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">One.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__decisionAnswer = 'NO';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Two.</npc_update>', true) });
+    await env.api.processUpdates(1);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, false);
+    assert.equal(env.world.entries[1].comment, 'Update Alice #2');
+    assert.equal(env.world.entries[1].disable, true);
+});
+
+test('decision model is off by default and entries stay active without any LLM call', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Plain.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.ok(!updateEntry.disable);
+    assert.equal(env.context.__fetchCalls, undefined);
+});
+
+// --- Recent entries menu: list, deactivate, delete ---------------------------
+
+test('captured character and update entries are logged and can be deactivated and deleted', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Description.</npc>') + '\n' + wrap('<npc_update name="Alice">Grows.</npc_update>', true) });
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    const saved = () => env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved().length, 2);
+    assert.equal(saved()[0].kind, 'update');
+    assert.equal(saved()[0].characterName, 'Alice');
+    assert.equal(saved()[1].kind, 'character');
+    const updateUid = saved()[0].uid;
+
+    assert.equal(await env.api.setRecentEntryDisabled('Test', updateUid, true), true);
+    assert.equal(env.world.entries[updateUid].disable, true);
+    assert.equal(saved().find(e => e.uid === updateUid).disabled, true);
+    assert.equal(await env.api.setRecentEntryDisabled('Test', updateUid, false), true);
+    assert.equal(env.world.entries[updateUid].disable, false);
+
+    assert.equal(await env.api.deleteRecentEntry('Test', updateUid), true);
+    assert.equal(updateUid in env.world.entries, false);
+    assert.equal(saved().some(e => e.uid === updateUid), false);
+    assert.equal(saved().length, 1);
+
+    assert.equal(await env.api.deleteRecentEntry('Test', 999), false);
+    assert.equal(await env.api.setRecentEntryDisabled('Test', 999, true), false);
+});
+
+test('recent entries log is capped and newest first', async () => {
+    const env = setup();
+    for (let i = 0; i < 60; i++) {
+        env.context.chat.push({ mes: wrap(`<npc name="N${i}">D${i}</npc>`) });
+        await env.api.processMessage(i);
+    }
+    const saved = env.context.extension_settings.characterSaver.recentEntries;
+    assert.equal(saved.length, 50);
+    assert.equal(saved[0].characterName, 'N59');
+    assert.equal(saved[49].characterName, 'N10');
+});
+
+test('settings render exposes the decision connection fields and the recent entries menu entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-x' } });
+    await vm.runInContext('renderSettings()', env.context);
+    const drawer = env.element('#char-saver-settings');
+    assert.ok(drawer.innerHTML.includes('char_saver_test_decision_model'));
+    assert.ok(drawer.innerHTML.includes('char_saver_recent_entries_button'));
+    assert.ok(drawer.innerHTML.includes('char_saver_decision_base_url'));
+    const toggle = env.element('char_saver_use_decision_model');
+    assert.equal(toggle.checked, true);
+    const baseUrl = env.element('char_saver_decision_base_url');
+    assert.equal(baseUrl.value, 'https://openrouter.ai/api/v1/systemone');
+    assert.equal(env.element('char_saver_decision_model').value, 'jev-latest');
+    assert.equal(env.element('char_saver_decision_api_key').value, 'sk-x');
+    assert.equal(env.element('char_saver_decision_api_mode').value, 'auto');
+    assert.equal(env.element('char_saver_decision_max_tokens').value, 512);
+
+    baseUrl.value = 'https://api.nano-gpt.com/api/v1';
+    baseUrl.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionConnection.baseUrl, 'https://api.nano-gpt.com/api/v1');
+    const mode = env.element('char_saver_decision_api_mode');
+    mode.value = 'decisions';
+    mode.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.decisionApiMode, 'decisions');
+    toggle.checked = false;
+    toggle.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
+
+    assert.ok(drawer.innerHTML.includes('char_saver_decision_log_button'));
+
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Text</npc>') });
+    await env.api.processMessage(0);
+    const button = env.element('char_saver_recent_entries_button');
+    button.listeners.click();
+    assert.equal(env.context.__windowOpens.length, 1);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverRecentEntries');
+    const written = env.context.__fakeWindow.document.written;
+    assert.ok(written.includes('History'));
+    assert.ok(written.includes('Alice'));
+
+    // decision log button opens its own window
+    const logButton = env.element('char_saver_decision_log_button');
+    logButton.listeners.click();
+    assert.equal(env.context.__windowOpens[1][1], 'charSaverDecisionLog');
+    assert.ok(env.context.__fakeWindow.document.written.includes('Decision Log'));
+
+    // popup-blocked fallback shows the history in an in-app popup instead
+    env.context.__windowBlocked = true;
+    button.listeners.click();
+    assert.equal(env.context.__windowOpens.length, 3);
+    assert.ok(env.context.__popupCalls.at(-1)[0].includes('Alice'));
+});
+
 test('duplicate MESSAGE_RECEIVED events for one message save each block only once', async () => {
     const env = setup();
     const update = '<npc_update name="Alice">Update</npc_update>';
@@ -1179,4 +1444,646 @@ test('duplicate detection also matches legacy numbered entries', async () => {
     await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Name: Alice\nNew.');
     assert.equal(env.world.entries[1].comment, 'Update Alice #5');
     assert.equal(env.calls.save, 1);
+});
+
+// --- Decision model: event path and test hook -------------------------------
+
+test('decision model works through the real MESSAGE_RECEIVED event path (chat mode)', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Stem.</npc>') + '\n' + wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.handlers.message(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, false);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('chat mode posts OpenAI-style messages to {baseUrl}/chat/completions', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'chat');
+    assert.equal(result.url, 'https://openrouter.ai/api/v1/chat/completions');
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.ok(Array.isArray(body.messages));
+    assert.equal(body.messages[0].role, 'system');
+    assert.match(body.messages[1].content, /Test Dummy/);
+    assert.equal(body.max_tokens, 512);
+});
+
+test('testDecisionModel hook sends a sample question and reports the parsed answer', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'chat');
+    assert.equal(result.confirmed, true);
+    assert.equal(result.raw, 'YES');
+    assert.equal(result.baseUrl, 'https://openrouter.ai/api/v1');
+    assert.equal(result.model, 'jev-latest');
+    assert.equal(result.hasApiKey, true);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    const userContent = body.messages[1].content;
+    assert.match(userContent, /Test Dummy/);
+    assert.match(userContent, /sample character/);
+    assert.match(userContent, /learns a completely new skill/);
+
+    env.context.__decisionAnswer = 'NO';
+    const negative = await env.api.testDecisionModel();
+    assert.equal(negative.ok, true);
+    assert.equal(negative.confirmed, false);
+});
+
+test('testDecisionModel reports errors instead of throwing; missing key sends no Authorization header', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__fetchResponder = async () => { throw new Error('api down'); };
+    const failed = await env.api.testDecisionModel();
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /api down/);
+    assert.equal(failed.baseUrl, 'https://openrouter.ai/api/v1');
+
+    const noKey = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1', model: 'm', apiKey: '' } });
+    noKey.context.__decisionAnswer = 'YES';
+    const okNoKey = await noKey.api.testDecisionModel();
+    assert.equal(okNoKey.ok, true);
+    assert.equal(okNoKey.hasApiKey, false);
+    assert.equal(noKey.context.__fetchCalls[0].options.headers.Authorization, undefined);
+});
+
+test('decision answer parsing only accepts an explicit YES', async () => {
+    const env = setup();
+    assert.equal(env.api.parseDecisionAnswer('YES'), true);
+    assert.equal(env.api.parseDecisionAnswer('  yes, it is'), true);
+    assert.equal(env.api.parseDecisionAnswer('Yes.'), true);
+    assert.equal(env.api.parseDecisionAnswer('NO'), false);
+    assert.equal(env.api.parseDecisionAnswer('yesterday'), false);
+    assert.equal(env.api.parseDecisionAnswer(''), false);
+    assert.equal(env.api.parseDecisionAnswer(undefined), false);
+});
+
+test('formatDecisionError flattens the host error cause chain (e.g. 404 Not Found)', () => {
+    const env = setup();
+    const wrapped = new Error('API request failed', { cause: new Error('Not Found') });
+    assert.equal(env.api.formatDecisionError(wrapped), 'API request failed: Not Found');
+    assert.equal(env.api.formatDecisionError(new Error('plain')), 'plain');
+    assert.equal(env.api.formatDecisionError('string error'), 'string error');
+    assert.equal(env.api.formatDecisionError(null), 'Unknown error');
+});
+
+test('testDecisionModel reports connection details and HTTP errors with status', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__fetchResponder = async () => ({
+        ok: false, status: 404,
+        json: async () => ({ error: { code: 404, message: 'Not Found' } }),
+    });
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Not Found/);
+    assert.equal(result.mode, 'systemone');
+    assert.equal(result.url, 'https://openrouter.ai/api/v1/systemone');
+    assert.equal(result.model, 'jev-latest');
+    assert.match(result.hint, /chat\/completions/);
+});
+
+test('resolveDecisionEndpoint resolves from the own base URL and API mode', () => {
+    const conn = baseUrl => ({ decisionConnection: { baseUrl, model: 'm', apiKey: 'k' } });
+    const resolve = e => JSON.stringify(e.api.resolveDecisionEndpoint());
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1/systemone'))),
+        JSON.stringify({ mode: 'systemone', url: 'https://openrouter.ai/api/v1/systemone' }));
+    assert.equal(resolve(setup(conn('https://api.nano-gpt.com/api/v1/decisions'))),
+        JSON.stringify({ mode: 'decisions', url: 'https://api.nano-gpt.com/api/v1/decisions' }));
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1'))),
+        JSON.stringify({ mode: 'chat', url: 'https://openrouter.ai/api/v1/chat/completions' }));
+    assert.equal(resolve(setup(conn('https://openrouter.ai/api/v1/'))),
+        JSON.stringify({ mode: 'chat', url: 'https://openrouter.ai/api/v1/chat/completions' }));
+    assert.equal(resolve(setup(conn(''))), JSON.stringify({ mode: 'chat', url: null }));
+    assert.equal(resolve(setup({ ...conn('https://openrouter.ai/api/v1'), decisionApiMode: 'decisions' })),
+        JSON.stringify({ mode: 'decisions', url: 'https://openrouter.ai/api/v1/decisions' }));
+    assert.equal(resolve(setup({ ...conn('https://api.nano-gpt.com/api/v1'), decisionApiMode: 'systemone' })),
+        JSON.stringify({ mode: 'systemone', url: 'https://api.nano-gpt.com/api/v1/systemone' }));
+    // an already-explicit endpoint URL wins over the mode
+    assert.equal(resolve(setup({ ...conn('https://openrouter.ai/api/v1/systemone'), decisionApiMode: 'decisions' })),
+        JSON.stringify({ mode: 'systemone', url: 'https://openrouter.ai/api/v1/systemone' }));
+});
+
+test('systemone base URL is called directly with a typed noul question and Bearer key', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__noul = 0.96;
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'systemone');
+    assert.equal(result.url, 'https://openrouter.ai/api/v1/systemone');
+    assert.equal(result.noul, 0.96);
+    assert.equal(result.confirmed, true);
+
+    assert.equal(env.context.__fetchCalls.length, 1);
+    const call = env.context.__fetchCalls[0];
+    assert.equal(call.url, 'https://openrouter.ai/api/v1/systemone');
+    assert.equal(call.options.method, 'POST');
+    assert.equal(call.options.headers.Authorization, 'Bearer sk-test-key');
+    const body = JSON.parse(call.options.body);
+    assert.equal(body.model, 'jev-latest');
+    assert.equal(body.questions.on_character.type, 'noul');
+    assert.equal(body.questions.adds_new_information.type, 'noul');
+    assert.match(body.questions.on_character.instructions, /`proposed_update`/);
+    assert.match(body.questions.on_character.instructions, /`character`/);
+    assert.match(body.questions.adds_new_information.instructions, /`existing_stem`/);
+    assert.ok(body.questions.on_character.criteria.true);
+    assert.ok(body.questions.on_character.criteria.false);
+    assert.ok(body.questions.adds_new_information.criteria.true);
+    assert.ok(body.questions.adds_new_information.criteria.false);
+    assert.equal(body.state.character, 'Test Dummy');
+    assert.match(body.state.proposed_update, /new skill/);
+});
+
+test('decisions mode appends /decisions to the base URL and uses a string state', async () => {
+    const env = setup({ useDecisionModel: true, decisionApiMode: 'decisions', decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' } });
+    env.context.__noul = 0.8;
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'decisions');
+    assert.equal(result.url, 'https://api.nano-gpt.com/api/v1/decisions');
+    assert.equal(result.confirmed, true);
+    assert.equal(env.context.__fetchCalls[0].options.headers.Authorization, 'Bearer sk-nano');
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.equal(typeof body.state, 'string');
+    assert.match(body.state, /character: Test Dummy/);
+    assert.match(body.state, /existing_stem:/);
+    assert.match(body.state, /proposed_update:/);
+    assert.ok(body.questions.on_character.criteria.true);
+    assert.ok(body.questions.on_character.criteria.false);
+    assert.ok(body.questions.adds_new_information.criteria.true);
+    assert.equal(body.model, 'liquid/d1.2');
+});
+
+test('noul below the threshold does not confirm; HTTP errors are reported with status', async () => {
+    const env = setup({ useDecisionModel: true, decisionNoulThreshold: 0.7, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__noul = 0.6;
+    const low = await env.api.testDecisionModel();
+    assert.equal(low.ok, true);
+    assert.equal(low.noul, 0.6);
+    assert.equal(low.confirmed, false);
+
+    env.context.__fetchResponder = async () => ({
+        ok: false, status: 404,
+        json: async () => ({ error: { code: 404, message: 'Not Found' } }),
+    });
+    const failed = await env.api.testDecisionModel();
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /Not Found/);
+
+    env.context.__fetchResponder = async () => ({ ok: false, status: 401, json: async () => ({}) });
+    const unauthorized = await env.api.testDecisionModel();
+    assert.equal(unauthorized.ok, false);
+    assert.match(unauthorized.error, /HTTP 401/);
+    assert.match(unauthorized.error, /API key/);
+});
+
+test('confirmation requires every noul question to reach the threshold (AND); reported noul is the minimum', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__noulOnCharacter = 0.99;
+    env.context.__noulNewInfo = 0.3;
+    const result = await env.api.testDecisionModel();
+    assert.equal(result.ok, true);
+    assert.equal(result.confirmed, false);
+    assert.equal(result.noul, 0.3);
+    assert.equal(result.nouls.on_character, 0.99);
+    assert.equal(result.nouls.adds_new_information, 0.3);
+
+    env.context.__noulOnCharacter = 0.99;
+    env.context.__noulNewInfo = 0.99;
+    const both = await env.api.testDecisionModel();
+    assert.equal(both.confirmed, true);
+    assert.equal(both.noul, 0.99);
+
+    // a missing answer for one question means no confirmation
+    env.context.__fetchResponder = async () => ({
+        ok: true, status: 200,
+        json: async () => ({ answers: { on_character: { noul: 0.99, type: 'noul' } } }),
+    });
+    const partial = await env.api.testDecisionModel();
+    assert.equal(partial.confirmed, false);
+    assert.equal(partial.noul, null);
+});
+
+test('long stems are capped in the sent prompt but logged in full', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    const longStem = 'x'.repeat(10000);
+    const confirmed = await env.api.askDecisionModel('Alice', longStem, 'Learns to fly.');
+    assert.equal(confirmed, true);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.state.existing_stem, /earlier entries truncated/);
+    assert.ok(body.state.existing_stem.length < 10000);
+    const log = env.context.extension_settings.characterSaver.decisionLog;
+    assert.equal(log[0].stem.length, 10000);
+
+    // short stems pass through unchanged
+    const env2 = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    await env2.api.askDecisionModel('Alice', 'short stem', 'Learns to fly.');
+    const body2 = JSON.parse(env2.context.__fetchCalls[0].options.body);
+    assert.equal(body2.state.existing_stem, 'short stem');
+    assert.equal(env2.api.truncateStemForPrompt('abc', 10), 'abc');
+    assert.equal(env2.api.truncateStemForPrompt('abcdef', 3), '\n[... earlier entries truncated ...]\ndef');
+});
+
+test('chat mode asks the positive, concrete relevance question', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    await env.api.testDecisionModel();
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.messages[1].content, /not already present in the existing character stem/);
+    assert.match(body.messages[1].content, /Answer only with YES or NO/);
+});
+
+test('decision gating through the event path uses the systemone endpoint and threshold', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__noul = 0.9;
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.handlers.message(0);
+    let updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, false);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/systemone');
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.state.existing_stem, /\(none\)/);
+    assert.match(body.state.proposed_update, /Learns to fly/);
+
+    const env2 = setup({ useDecisionModel: true, decisionNoulThreshold: 0.95, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env2.context.__noul = 0.9;
+    env2.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true) });
+    await env2.handlers.message(0);
+    updateEntry = Object.values(env2.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(updateEntry.disable, true);
+});
+
+test('old decisionProfileId setting migrates base URL and model from the connection profile', () => {
+    const env = setup({ useDecisionModel: true, decisionProfileId: 'p1' });
+    const conn = env.context.extension_settings.characterSaver.decisionConnection;
+    assert.equal(conn.baseUrl, 'https://openrouter.ai/api/v1');
+    assert.equal(conn.model, 'jev-latest');
+    assert.equal('decisionProfileId' in env.context.extension_settings.characterSaver, false);
+});
+
+// --- History window + decision log -------------------------------------------
+
+test('history opens in a new window and contains the captured entries', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Desc.</npc>') + '\n' + wrap('<npc_update name="Alice">Grows.</npc_update>', true) });
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    const win = env.api.openRecentEntriesWindow();
+    assert.ok(win);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverRecentEntries');
+    const html = env.context.__fakeWindow.document.written;
+    assert.ok(html.includes('Character Saver'));
+    assert.ok(html.includes('History'));
+    assert.ok(html.includes('Alice'));
+    assert.ok(html.includes('Update for Alice'));
+    assert.ok(html.includes('char-saver-recent-delete'));
+    assert.ok(html.includes('char-saver-recent-toggle'));
+    const doc = env.api.buildRecentEntriesDocument(env.api.getRecentEntries());
+    assert.ok(doc.startsWith('<!DOCTYPE html>'));
+});
+
+test('decision log records requests with sent data, raw answer and outcome', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Alice stem.', key: ['Alice'] },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__decisionAnswer = 'NO';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true) });
+    await env.api.processUpdates(1);
+    env.context.__fetchResponder = async () => { throw new Error('api down'); };
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Breaks.</npc_update>', true) });
+    await env.api.processUpdates(2);
+
+    const log = () => env.context.extension_settings.characterSaver.decisionLog;
+    assert.equal(log().length, 3);
+    // newest first: error, NO, YES
+    assert.equal(log()[0].confirmed, false);
+    assert.match(log()[0].error, /api down/);
+    assert.equal(log()[1].confirmed, false);
+    assert.equal(log()[1].raw, 'NO');
+    assert.equal(log()[2].confirmed, true);
+    assert.equal(log()[2].raw, 'YES');
+    assert.equal(log()[2].kind, 'update');
+    assert.equal(log()[2].mode, 'chat');
+    assert.equal(log()[2].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.match(log()[2].update, /Learns to fly/);
+    assert.match(log()[2].stem, /Alice stem\./);
+    assert.equal(typeof log()[2].timestamp, 'number');
+
+    // the test hook is logged as kind 'test'
+    env.context.__fetchResponder = null;
+    env.context.__decisionAnswer = 'YES';
+    await env.api.testDecisionModel();
+    assert.equal(log().length, 4);
+    assert.equal(log()[0].kind, 'test');
+    assert.equal(log()[0].characterName, 'Test Dummy');
+    assert.equal(log()[0].confirmed, true);
+
+    // the log is capped and can be cleared
+    const env2 = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    for (let i = 0; i < 60; i++) await env2.api.testDecisionModel();
+    assert.equal(env2.context.extension_settings.characterSaver.decisionLog.length, 50);
+    env2.api.clearDecisionLog();
+    assert.equal(env2.context.extension_settings.characterSaver.decisionLog.length, 0);
+});
+
+test('decision log window renders entries with raw answer and sent data', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' } });
+    env.context.__noul = 0.9;
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const win = env.api.openDecisionLogWindow();
+    assert.ok(win);
+    assert.equal(env.context.__windowOpens[0][1], 'charSaverDecisionLog');
+    const html = env.context.__fakeWindow.document.written;
+    assert.ok(html.includes('Decision Log'));
+    assert.ok(html.includes('CONFIRMED'));
+    assert.ok(html.includes('noul 0.9'));
+    assert.ok(html.includes('systemone'));
+    assert.ok(html.includes('Flies.'));
+    assert.ok(html.includes('Sent stem'));
+    assert.ok(html.includes('Raw answer'));
+    assert.ok(html.includes('char-saver-clear-decision-log'));
+
+    // popup fallback when the window is blocked
+    env.context.__windowBlocked = true;
+    const blocked = env.api.openDecisionLogWindow();
+    assert.equal(blocked, null);
+    assert.ok(env.context.__popupCalls.at(-1)[0].includes('Decision Log'));
+});
+
+// --- Stage 0: log redaction, delimiter validation, failed-save toasts ------
+
+test('settings logs never contain the decision API key', async () => {
+    const env = setup({ decisionConnection: { baseUrl: 'https://api.test/v1', model: 'm', apiKey: 'sk-first-secret' } });
+    await vm.runInContext('renderSettings()', env.context);
+    const logs = [];
+    env.context.console = { log: (...args) => logs.push(args), warn() {}, error() {}, debug() {} };
+    const key = env.element('char_saver_decision_api_key');
+    key.value = 'sk-second-secret';
+    key.listeners.input();
+    assert.ok(logs.length > 0);
+    const dumped = JSON.stringify(logs);
+    assert.ok(!dumped.includes('sk-second-secret'), 'logged settings must not contain the new key');
+    assert.ok(!dumped.includes('sk-first-secret'), 'logged settings must not contain the old key');
+    assert.ok(dumped.includes('(set)'), 'the redaction placeholder must be visible');
+    assert.equal(env.context.extension_settings.characterSaver.decisionConnection.apiKey, 'sk-second-secret');
+});
+
+test('empty delimiters disable detection instead of matching everywhere', () => {
+    const env = setup({ startDelimiter: '', endDelimiter: '' });
+    assert.equal(env.api.detectCharacterBlocks('any text').length, 0);
+    assert.equal(env.api.detectUpdateBlocks(wrap('Name: Alice', true)).length, 1);
+    const other = setup({ updateStartDelimiter: '', updateEndDelimiter: '' });
+    assert.equal(other.api.detectUpdateBlocks('any text').length, 0);
+    assert.equal(other.api.detectCharacterBlocks(wrap('Name: Alice')).length, 1);
+});
+
+test('delimiter validation warns about empty, identical and overlapping delimiters', async () => {
+    const env = setup();
+    await vm.runInContext('renderSettings()', env.context);
+    const warning = env.element('char_saver_delimiter_warning');
+    assert.equal(warning.hidden, true);
+    assert.equal(warning.textContent, '');
+
+    const start = env.element('char_saver_start_delimiter');
+    start.value = '';
+    start.listeners.input();
+    assert.equal(warning.hidden, false);
+    assert.ok(warning.textContent.includes('Character start delimiter is empty'));
+
+    start.value = '<!-- new character start';
+    start.listeners.input();
+    const updateStart = env.element('char_saver_update_start_delimiter');
+    updateStart.value = '<!-- new character start';
+    updateStart.listeners.input();
+    assert.ok(warning.textContent.includes('start delimiters are identical'));
+
+    updateStart.value = '<!-- update character start';
+    updateStart.listeners.input();
+    assert.equal(warning.hidden, true);
+
+    updateStart.value = '<!-- new character start extra';
+    updateStart.listeners.input();
+    assert.ok(warning.textContent.includes('start delimiters overlap'));
+});
+
+test('a failed character save warns via toast and keeps the block', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args), success() {}, info() {} };
+    const save = env.context.saveWorldInfo;
+    env.context.saveWorldInfo = async () => { throw new Error('save failed'); };
+    const original = wrap('<npc name="Alice">Description.</npc>');
+    env.context.chat.push({ mes: original });
+    await env.api.processMessage(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /Could not save 1 character block/);
+
+    env.context.saveWorldInfo = save;
+    warnings.length = 0;
+    env.context.chat.push({ mes: wrap('<npc name="Bob">Description.</npc>') });
+    await env.api.processMessage(1);
+    assert.equal(warnings.length, 0);
+    assert.ok(Object.values(env.world.entries).some(e => e.comment === 'Character: Bob'));
+});
+
+test('a failed update save warns via toast and keeps the block', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args), success() {}, info() {} };
+    env.context.saveWorldInfo = async () => { throw new Error('save failed'); };
+    const original = wrap('<npc_update name="Alice">Update.</npc_update>', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /Could not save 1 update block/);
+});
+
+// --- Stage 1: ask timing, decline memory, decision timeout, name collisions -
+
+test('the lorebook ask happens only for messages with blocks, at most once', async () => {
+    const env = setup();
+    env.context.chat_metadata = {};
+    env.context.POPUP_TYPE = { CONFIRM: 1 };
+    let popups = 0;
+    env.context.callGenericPopup = async () => { popups++; return false; }; // decline
+    const notes = [];
+    env.context.toastr = { warning() {}, success() {}, info: (...args) => notes.push(args) };
+
+    // No blocks: no popup at all, even without a configured lorebook.
+    env.context.chat.push({ mes: 'Just a normal reply.' });
+    await env.handlers.message(0);
+    assert.equal(popups, 0);
+
+    // Blocks of both kinds: exactly one popup, which is declined.
+    const message = wrap('<npc name="Alice">Creation</npc>') + '\n' + wrap('<npc_update name="Alice">Grows</npc_update>', true);
+    env.context.chat.push({ mes: message });
+    await env.handlers.message(1);
+    assert.equal(popups, 1);
+    assert.equal(env.context.chat[1].mes, message);
+    assert.ok(notes.some(([text]) => /No lorebook set/.test(text)));
+
+    // The decline is remembered: later messages do not ask again.
+    env.context.chat.push({ mes: wrap('<npc name="Bob">Later</npc>') });
+    await env.handlers.message(2);
+    assert.equal(popups, 1);
+    assert.equal(env.context.chat[2].mes, wrap('<npc name="Bob">Later</npc>'));
+    assert.equal(env.context.chat_metadata.characterSaverLorebookDeclined, true);
+
+    // Selecting a lorebook clears the decline and re-enables saving.
+    env.api.setConfiguredLorebookName('Test');
+    assert.equal('characterSaverLorebookDeclined' in env.context.chat_metadata, false);
+    await env.handlers.message(2);
+    assert.equal(popups, 1);
+    assert.ok(Object.values(env.world.entries).some(e => e.comment === 'Character: Bob'));
+    assert.equal(env.context.chat[2].mes, '');
+});
+
+test('decision requests time out and leave the update deactivated', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.AbortController = class {
+        constructor() { this.signal = { aborted: false }; }
+        abort() { this.signal.aborted = true; }
+    };
+    env.context.setTimeout = fn => { fn(); return 1; };
+    env.context.clearTimeout = () => {};
+    env.context.fetch = async (url, options) => {
+        if (options?.signal?.aborted) {
+            const error = new Error('The operation was aborted');
+            error.name = 'AbortError';
+            throw error;
+        }
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) };
+    };
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Slow.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.equal(entry.disable, true);
+    const log = env.context.extension_settings.characterSaver.decisionLog;
+    assert.match(log[0].error, /timed out after 30s/);
+    assert.equal(log[0].confirmed, false);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('the decision timeout setting renders and clamps to 5..300 seconds', async () => {
+    const env = setup();
+    await vm.runInContext('renderSettings()', env.context);
+    const input = env.element('char_saver_decision_timeout');
+    assert.equal(input.value, 30);
+    input.value = '500';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 300);
+    input.value = '1';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 5);
+    input.value = '20';
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.decisionTimeoutSeconds, 20);
+});
+
+test('auto-created lorebook names avoid same-minute collisions', async () => {
+    const env = setup();
+    env.context.chat_metadata = {};
+    env.context.POPUP_TYPE = { CONFIRM: 1 };
+    env.context.callGenericPopup = async () => true;
+    const now = new Date();
+    // The generated name runs through sanitizeWorldName: ":" becomes a space.
+    const time = now.toTimeString().slice(0, 5).replace(':', ' ');
+    const base = `Hero Chat Lorebook ${now.toISOString().slice(0, 10)} ${time}`;
+    env.worlds[base] = { entries: {} };
+    env.context.world_names.push(base);
+
+    env.context.chat.push({ mes: wrap('<npc name="Alice">Creation</npc>') });
+    await env.api.processMessage(0);
+
+    const created = env.context.world_names.find(name => name !== 'Test' && name !== base);
+    assert.equal(created, `${base} 2`);
+    assert.equal(env.context.chat_metadata.characterSaverWorld, created);
+    assert.equal(env.worlds[created].entries[0].key[0], 'Alice');
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+// --- Stage 2: decision outside the write queue, cleanup, log fallback -------
+
+test('a pending decision request does not block other lorebook writes', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const gate = deferred();
+    env.context.__fetchResponder = () => gate.promise;   // decision hangs
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Slow.</npc_update>', true) });
+    const pending = env.api.processUpdates(0);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // The update entry is already saved (deactivated) while the decision hangs.
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    assert.ok(entry, 'the entry must be saved before the decision answers');
+    assert.equal(entry.disable, true);
+
+    // Another write to the same lorebook completes while the decision pends.
+    assert.equal(await env.api.setRecentEntryDisabled('Test', entry.uid, true), true);
+    assert.equal(env.world.entries[entry.uid].disable, true);
+
+    gate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await pending;
+    assert.equal(env.world.entries[entry.uid].disable, false);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('append mode: a later sibling decision governs the shared update entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const firstGate = deferred();
+    const answers = [
+        firstGate.promise,
+        Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'NO' } }] }) }),
+    ];
+    let call = 0;
+    env.context.__fetchResponder = () => answers[call++];
+
+    const first = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'First update.');
+    await new Promise(resolve => setImmediate(resolve));
+    const second = await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Second update.');
+    assert.equal(second, true);
+
+    const entry = () => Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    // The second update appended while the first decision was still pending;
+    // its declined decision leaves the shared entry deactivated.
+    assert.equal(entry().content, 'First update.\nSecond update.');
+    assert.equal(entry().disable, true);
+
+    // The first decision confirms, but must not enable the shared entry that
+    // a later, declined sibling governs.
+    firstGate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await first;
+    assert.equal(entry().disable, true);
+});
+
+test('separate mode: decisions activate their own numbered entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, separateUpdateEntries: true });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'One.'), true);
+    assert.equal(env.world.entries[0].disable, false);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+});
+
+test('the decision-log fallback popup reuses the rendered rows', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Flies.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    env.context.__windowBlocked = true;
+    assert.equal(env.api.openDecisionLogWindow(), null);
+    const popup = env.context.__popupCalls.at(-1)[0];
+    assert.ok(popup.includes('Decision Log'));
+    assert.ok(popup.includes('CONFIRMED'));
+    assert.ok(!popup.includes('<!DOCTYPE'), 'the fallback shows rows, not the whole window document');
 });
