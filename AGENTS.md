@@ -60,13 +60,13 @@ aus der angezeigten Nachricht.
   dem Schreiben des Updates erfasst. Testmöglichkeit: Button „Test decision model" bzw.
   `CharacterSaver.testDecisionModel()`.
 - **Recent Entries / History:** Jeder erfolgreiche Save wird in `settings.recentEntries`
-  (max. 50, neuste zuerst) protokolliert. Der Menüeintrag öffnet die History in einem
+  (max. 50, neuste zuerst) protokolliert. Der Button „History" öffnet die History in einem
   **eigenen Fenster** (`window.open` + `document.write`, Fallback: großes In-App-Popup bei
   Popup-Blocker); dort kann pro Eintrag deaktiviert (`setRecentEntryDisabled`) bzw. gelöscht
   (`deleteRecentEntry` via `deleteWorldInfoEntry`) werden.
 - **Decision-Log:** Jede Decision-Anfrage wird in `settings.decisionLog` (max. 50, neuste
   zuerst) mitgeschrieben: Timestamp, kind (`update`/`test`), Charakter, gesendeter Stem + Update,
-  Modus/Endpoint, Roh-Antwort, noul, confirmed, error. Fenster via "Open decision log" (mit
+  Modus/Endpoint, Roh-Antwort, noul, confirmed, error. Fenster via Button „Decision log" (mit
   Clear-Button); `recordDecisionLog` in `askDecisionModel`/`testDecisionModel`.
 - **Konfiguration pro Chat oder pro Charakterkarte:** Lorebook-Auswahl via
   `chat_metadata.characterSaverWorld` (Scope `chat`) oder
@@ -90,7 +90,9 @@ aus der angezeigten Nachricht.
 
 - **Tests:** `node --test test/*.test.mjs` (Node-Test-Runner, VM-basierte Host-Stubs, kein DOM nötig).
 - **Lokale Struktur:** `index.js` (gesamte Logik), `index.html` (Settings-Markup, gespiegelt in
-  `renderSettings()` in `index.js`), `manifest.json`, `test/parser.test.mjs`.
+  `renderSettings()` in `index.js` — Sync wird durch `test/settings-ui.test.mjs` erzwungen),
+  `style.css` (reines Layout-Styling der Settings, via `manifest.json` `css`/`dark_css` geladen),
+  `manifest.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`.
 - **Debugging in SillyTavern:** Konsole filtern auf `[CharacterSaver]`; Test-Hooks über
   `globalThis.CharacterSaver` (siehe Export am Ende von `index.js`).
 - **Keine neuen Dependencies** einführen; Extension bleibt plain JS ohne Build.
@@ -99,5 +101,8 @@ aus der angezeigten Nachricht.
 
 - Console-Logging mit Präfix `[CharacterSaver]`; `toastr` für Nutzerhinweise (nur wenn definiert).
 - Settings-Defaults in `defaultSettings` in `index.js`; Persistenz über `extension_settings.characterSaver`.
+- Settings-UI: Pause-Toggle, „History" und „Decision log" oben immer sichtbar; der Rest in
+  aufklappbaren Abschnitten (verschachtelte `inline-drawer`s). Beim Umstrukturieren darf keine
+  Funktion verschwinden: `test/settings-ui.test.mjs` prüft Spiegelung und alle Control-IDs.
 - Entry-Defaults: Character-Einträge order 99 / vectorized an; Update-Einträge order 100 /
   vectorized an, depth 4, probability 100, position 0; "All NPC" constant, order 98, vectorized aus.

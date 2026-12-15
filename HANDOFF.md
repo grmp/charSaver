@@ -4,14 +4,14 @@
 
 SillyTavern-Extension (plain JS, kein Build), die KI-generierte NPC-Blöcke zwischen
 konfigurierbaren Delimitern erkennt und als Lorebook-Einträge speichert.
-Repo: `grmp/charSaver`, Branch `main`, Dateien: `index.js`, `index.html`, `manifest.json`,
-`test/parser.test.mjs`, `README.md`.
+Repo: `grmp/charSaver`, Branch `main`, Dateien: `index.js`, `index.html`, `style.css`,
+`manifest.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`, `README.md`.
 
 ## Kernlogik in `index.js`
 
 | Bereich | Funktion(en) | Hinweis |
 |---|---|---|
-| Settings | `defaultSettings`, `loadSettings`, `saveSettings`, `renderSettings` | UI-HTML steht inline in `renderSettings()` und gespiegelt in `index.html` |
+| Settings | `defaultSettings`, `loadSettings`, `saveSettings`, `renderSettings` | UI-HTML steht inline in `renderSettings()` und gespiegelt in `index.html` (Sync + Control-ID-Check via `test/settings-ui.test.mjs`); Struktur: Pause/History/Decision log oben, Rest in aufklappbaren `inline-drawer`-Abschnitten; Layout-Feinschliff in `style.css` |
 | Delimiter-Erkennung | `detectCharacterBlocks`, `detectUpdateBlocks`, `stripBlockDelimiters` | Regex via `escapeRegExp` aus den Settings |
 | Parsing | `parseCharacterBlock`, `parseUpdateBlock`, `extractNpcName`, `splitUpdateBlock` | `name`-Attribut aus `<npc>`/`<npc_update>` schlägt Legacy-Formate (`Name:`, `**Name**`) |
 | Schreiben | `createLorebookEntry`, `createOrUpdateLorebookEntry`, `queueWorldWrite`, `nextUpdateNumber` | Serialisiert pro Lorebook; Counter in `settings.updateEntryCounters`; Duplikat-Check + Decision-Model-Gating + Recent-Entry-Log im selben Write |

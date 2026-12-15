@@ -196,28 +196,44 @@ Regression tests can be run with `node --test test/*.test.mjs`.
 
 ## Settings
 
-The extension settings can be found in **Extensions → Character Saver**:
+The extension settings can be found in **Extensions → Character Saver**. The pause toggle and the two windows (history, decision log) are always visible at the top; everything else is grouped into collapsible sections: **Lorebook**, **Character Creation**, **Character Updates**, **Decision Model** and **How it works**.
 
-- **Pause for this Chat**: Stops new and pending message processing in the current chat (default: off). The setting is saved per chat and restored when switching chats or reloading. Unsaved delimiter blocks remain in the messages; a save already in progress may finish, and only its successfully saved blocks are removed. A lorebook creation already in progress may finish too: the book stays selected in the same chat, while entry processing remains cancelled. Unpausing allows future messages to be processed and does not automatically replay skipped messages or restart cancelled work.
-- **Lorebook Setting valid for**: Chooses whether the lorebook selection applies to the current chat (default) or to all chats of the current character card. Cards with the same display name have independent settings. Older name-based settings are migrated only when the name identifies a single card; ambiguous choices must be selected again.
-- **Lorebook**: Selects the lorebook where characters are saved and attaches it as the active chat lorebook so SillyTavern can use its entries in prompts. Existing native chat lorebook assignments remain usable. Character-scoped selections are attached when opening each chat of that card. With "(not set)" the extension asks before creating a new lorebook.
-- **Create New Lorebook**: Creates a new lorebook and selects it for the current scope. Lorebook names must not contain ":"; colons are replaced automatically. If the chat, character, scope, or selection changes during creation, the new empty book is removed instead of replacing the new target's selection. A book edited in the meantime is preserved, and a warning identifies books that could not be cleaned up. Rejected creations do not change the current selection.
-- **Character Creation Start Delimiter**: Marks the beginning of a character introduction (default: `<!-- new character start`)
-- **Character Creation End Delimiter**: Marks the end of a character introduction (default: `new character end -->`)
-- **Character Update Start Delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
+Always visible at the top:
+
+- **Pause for this chat**: Stops new and pending message processing in the current chat (default: off). The setting is saved per chat and restored when switching chats or reloading. Unsaved delimiter blocks remain in the messages; a save already in progress may finish, and only its successfully saved blocks are removed. A lorebook creation already in progress may finish too: the book stays selected in the same chat, while entry processing remains cancelled. Unpausing allows future messages to be processed and does not automatically replay skipped messages or restart cancelled work.
+- **History** (button): Opens the last captured character/update entries (newest first, up to 50) in a standalone window. Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook. If the popup blocker prevents the window, the list is shown as a large in-app popup instead
+- **Decision log** (button): Opens a standalone window with the decision log (up to 50 entries, newest first): every decision request with timestamp, character, mode/endpoint, the sent stem + update (expandable), the raw answer, the noul value, errors, and whether the update entry was activated (CONFIRMED / NOT CONFIRMED). Includes a "Clear log" button. Test-button calls are logged as kind `test`
+
+**Lorebook** section:
+
+- **Setting applies to**: Chooses whether the lorebook selection applies to the current chat (default) or to all chats of the current character card. Cards with the same display name have independent settings. Older name-based settings are migrated only when the name identifies a single card; ambiguous choices must be selected again.
+- **Selected lorebook**: Selects the lorebook where characters are saved and attaches it as the active chat lorebook so SillyTavern can use its entries in prompts. Existing native chat lorebook assignments remain usable. Character-scoped selections are attached when opening each chat of that card. With "(not set)" the extension asks before creating a new lorebook.
+- **Create new lorebook**: Creates a new lorebook and selects it for the current scope (type a name and press Enter). Lorebook names must not contain ":"; colons are replaced automatically. If the chat, character, scope, or selection changes during creation, the new empty book is removed instead of replacing the new target's selection. A book edited in the meantime is preserved, and a warning identifies books that could not be cleaned up. Rejected creations do not change the current selection.
+
+**Character Creation** section:
+
+- **Start delimiter**: Marks the beginning of a character introduction (default: `<!-- new character start`)
+- **End delimiter**: Marks the end of a character introduction (default: `new character end -->`)
+
+**Character Updates** section:
+
 - **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off)
-- **Character Update End Delimiter**: Marks the end of a character update (default: `update character end -->`)
-- **Use a decision model for updates**: When enabled, every update entry is first saved deactivated (`disable`). The extension then asks the decision LLM (via its own connection, see below) whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on confirmation is the entry activated. Errors or a missing connection leave the entry deactivated. (default: off)
-- **Decision Connection** (own mini connection manager, independent of SillyTavern's connection profiles and secret store — the API key is stored in the extension settings):
+- **Start delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
+- **End delimiter**: Marks the end of a character update (default: `update character end -->`)
+
+**Decision Model** section:
+
+- **Review updates with a decision model**: When enabled, every update entry is first saved deactivated (`disable`). The extension then asks the decision LLM (via its own connection, see below) whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on confirmation is the entry activated. Errors or a missing connection leave the entry deactivated. (default: off)
+- **Connection** (own mini connection manager, independent of SillyTavern's connection profiles and secret store — the API key is stored in the extension settings):
   - **Base URL**: API root, e.g. `https://openrouter.ai/api/v1` or `https://api.nano-gpt.com/api/v1`. A URL ending in `/systemone` or `/decisions` is used as that endpoint directly (auto mode).
   - **Model**: e.g. `jev-latest`
-  - **API Key**: sent as `Authorization: Bearer …`
-- **Decision API Mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models like Jev on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The question sent is a `noul` ("Is the proposed update a relevant extension of the existing character?") with the character stem + proposed update as `state`; the answer's `noul` probability confirms the update
-- **Decisions Threshold (noul)**: Minimum `noul` probability (0..1) to confirm an update as relevant (default: 0.5)
-- **Decision Max Tokens**: Maximum tokens for chat-mode decision requests (default: 512)
+  - **API key**: sent as `Authorization: Bearer …`
+- **API mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models like Jev on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The question sent is a `noul` ("Is the proposed update a relevant extension of the existing character?") with the character stem + proposed update as `state`; the answer's `noul` probability confirms the update
+- **Activation threshold (noul)**: Minimum `noul` probability (0..1) to confirm an update as relevant (default: 0.5)
+- **Max tokens**: Maximum tokens for chat-mode decision requests (default: 512)
 - **Test decision model**: Sends a sample relevance question ("is this update a relevant extension of the character?") through the decision connection and shows the connection (base URL, model, key status), mode, endpoint, the raw LLM answer plus the parsed YES/NO (or noul). On failure the full error chain (e.g. `Not Found`) and a configuration hint are shown
-- **Open decision log in a new window**: Opens a standalone window with the decision log (up to 50 entries, newest first): every decision request with timestamp, character, mode/endpoint, the sent stem + update (expandable), the raw answer, the noul value, errors, and whether the update entry was activated (CONFIRMED / NOT CONFIRMED). Includes a "Clear log" button. Test-button calls are logged as kind `test`
-- **Open history in a new window**: Opens the last captured character/update entries (newest first, up to 50) in a standalone window. Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook. If the popup blocker prevents the window, the list is shown as a large in-app popup instead
+
+**How it works** section: short summary of the processing flow (character creation, updates, block removal, decision-model gating).
 
 ## Troubleshooting
 

@@ -8,159 +8,171 @@
             <div class="marginBot5">
                 <label class="checkbox_label" for="char_saver_paused_for_chat">
                     <input id="char_saver_paused_for_chat" type="checkbox">
-                    <span>Pause for this Chat</span>
+                    <span>Pause for this chat</span>
                 </label>
-                <small>Stops new and pending processing in this chat. Unsaved delimiter blocks stay in the messages. A save already in progress may finish.</small>
+                <small>Stops all Character Saver processing in this chat. Delimiter blocks stay in the messages until it is turned off. A save already in progress may finish.</small>
+            </div>
+
+            <div class="marginBot5">
+                <div class="char_saver_quick_buttons">
+                    <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-clock-rotate-left"></i>
+                        <span>History</span>
+                    </div>
+                    <div id="char_saver_decision_log_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-list-ul"></i>
+                        <span>Decision log</span>
+                    </div>
+                </div>
+                <small>History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. Both open in a new window.</small>
             </div>
 
             <hr class="sysHR">
 
-            <div class="marginBot5">
-                <label>Lorebook</label>
-                <div class="marginBot5">
-                    <label for="char_saver_lorebook_scope">Lorebook Setting valid for</label>
-                    <select id="char_saver_lorebook_scope" class="text_pole">
-                        <option value="chat">This Chat</option>
-                        <option value="character">This Character</option>
-                    </select>
-                    <small>"This Chat": the lorebook setting applies to the current chat only. "This Character": the setting applies to all chats of the current character.</small>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-book"></i> Lorebook</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <div class="marginBot5">
-                    <label for="char_saver_lorebook_select">Lorebook</label>
-                    <select id="char_saver_lorebook_select" class="text_pole"></select>
-                    <small>Select the lorebook where characters are saved. "(not set)" asks before creating a new lorebook when a character is introduced.</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_new_lorebook_name">Create New Lorebook</label>
-                    <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook">
-                    <small>Creates a new lorebook with this name and selects it. Names must not contain ":".</small>
-                </div>
-            </div>
-
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Character Creation</label>
-                <div class="marginBot5">
-                    <label for="char_saver_start_delimiter">Start Delimiter</label>
-                    <input id="char_saver_start_delimiter" class="text_pole" type="text" placeholder="<!-- new character start">
-                    <small>Text that marks the beginning of a character introduction block</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_end_delimiter">End Delimiter</label>
-                    <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->">
-                    <small>Text that marks the end of a character introduction block</small>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label for="char_saver_lorebook_scope">Setting applies to</label>
+                        <select id="char_saver_lorebook_scope" class="text_pole">
+                            <option value="chat">This chat only</option>
+                            <option value="character">This character (all its chats)</option>
+                        </select>
+                        <small>"This chat only" saves the lorebook selection in the current chat. "This character" saves it on the character card and applies it to every chat of that card.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_lorebook_select">Selected lorebook</label>
+                        <select id="char_saver_lorebook_select" class="text_pole"></select>
+                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating a new lorebook when a character appears.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_new_lorebook_name">Create new lorebook</label>
+                        <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
+                        <small>Type a name and press Enter. The new lorebook is created and selected. Names must not contain ":".</small>
+                    </div>
                 </div>
             </div>
 
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Character Updates</label>
-                <div class="marginBot5">
-                    <label class="checkbox_label" for="char_saver_separate_update_entries">
-                        <input id="char_saver_separate_update_entries" type="checkbox">
-                        <span>Save each update as a separate entry</span>
-                    </label>
-                    <small>Off: append to "Update for [Name]". On: create "Update [Name] #1", "Update [Name] #2", etc. Numbers increase per character and lorebook, even after deleting entries.</small>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-user-plus"></i> Character Creation</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <div class="marginBot5">
-                    <label for="char_saver_update_start_delimiter">Start Delimiter</label>
-                    <input id="char_saver_update_start_delimiter" class="text_pole" type="text" placeholder="<!-- update character start">
-                    <small>Text that marks the beginning of a character progression block</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_update_end_delimiter">End Delimiter</label>
-                    <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->">
-                    <small>Text that marks the end of a character progression block</small>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label for="char_saver_start_delimiter">Start delimiter</label>
+                        <input id="char_saver_start_delimiter" class="text_pole" type="text" placeholder="<!-- new character start" spellcheck="false">
+                        <small>Marks the beginning of a block in which the AI introduces a new character.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_end_delimiter">End delimiter</label>
+                        <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
+                        <small>Marks the end of a character introduction block.</small>
+                    </div>
                 </div>
             </div>
 
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Decision Model (Update Activation)</label>
-                <div class="marginBot5">
-                    <label class="checkbox_label" for="char_saver_use_decision_model">
-                        <input id="char_saver_use_decision_model" type="checkbox">
-                        <span>Use a decision model for updates</span>
-                    </label>
-                    <small>When enabled, update entries are saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character.</small>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-user-pen"></i> Character Updates</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <div class="marginBot5">
-                    <label>Decision Connection (own, independent of SillyTavern profiles)</label>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label class="checkbox_label" for="char_saver_separate_update_entries">
+                            <input id="char_saver_separate_update_entries" type="checkbox">
+                            <span>Save each update as a separate entry</span>
+                        </label>
+                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_start_delimiter">Start delimiter</label>
+                        <input id="char_saver_update_start_delimiter" class="text_pole" type="text" placeholder="<!-- update character start" spellcheck="false">
+                        <small>Marks the beginning of a block in which the AI updates an existing character.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_end_delimiter">End delimiter</label>
+                        <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
+                        <small>Marks the end of a character update block.</small>
+                    </div>
+                </div>
+            </div>
+
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <div class="marginBot5">
+                        <label class="checkbox_label" for="char_saver_use_decision_model">
+                            <input id="char_saver_use_decision_model" type="checkbox">
+                            <span>Review updates with a decision model</span>
+                        </label>
+                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant extension of the existing character. Errors or a missing connection leave the entry deactivated.</small>
+                    </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
-                        <input id="char_saver_decision_base_url" class="text_pole" type="text" placeholder="https://openrouter.ai/api/v1">
-                        <small>API root. A URL ending in /systemone or /decisions is used as that endpoint directly (auto mode). The API key is stored in the extension settings.</small>
+                        <input id="char_saver_decision_base_url" class="text_pole" type="text" placeholder="https://openrouter.ai/api/v1" spellcheck="false">
+                        <small>API root of the decision provider, independent of SillyTavern connection profiles. A URL ending in /systemone or /decisions is used as that endpoint directly (auto mode).</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_model">Model</label>
-                        <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest">
+                        <input id="char_saver_decision_model" class="text_pole" type="text" placeholder="jev-latest" spellcheck="false">
+                        <small>Model name as expected by the provider, e.g. jev-latest.</small>
                     </div>
                     <div class="marginBot5">
-                        <label for="char_saver_decision_api_key">API Key</label>
+                        <label for="char_saver_decision_api_key">API key</label>
                         <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                        <small>Stored in the extension settings and sent as Authorization: Bearer.</small>
                     </div>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_decision_api_mode">Decision API Mode</label>
-                    <select id="char_saver_decision_api_mode" class="text_pole">
-                        <option value="auto">Auto (detect from base URL)</option>
-                        <option value="chat">Chat Completions</option>
-                        <option value="decisions">Decisions API (/decisions)</option>
-                        <option value="systemone">System One API (/systemone)</option>
-                    </select>
-                    <small>Decision models like Jev (OpenRouter/NanoGPT) are reached via their typed-questions API, not via chat completions (which would append "/chat/completions" and 404). "Auto" detects a base URL ending in /decisions or /systemone.</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_decision_noul_threshold">Decisions Threshold (noul)</label>
-                    <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
-                    <small>Minimum probability (0..1) of the "noul" answer for an update to count as a relevant extension.</small>
-                </div>
-                <div class="marginBot5">
-                    <label for="char_saver_decision_max_tokens">Decision Max Tokens</label>
-                    <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
-                </div>
-                <div class="marginBot5">
-                    <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
-                        <i class="fa-solid fa-vial"></i>
-                        <span>Test decision model</span>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_api_mode">API mode</label>
+                        <select id="char_saver_decision_api_mode" class="text_pole">
+                            <option value="auto">Auto (detect from base URL)</option>
+                            <option value="chat">Chat Completions</option>
+                            <option value="decisions">Decisions API (/decisions)</option>
+                            <option value="systemone">System One API (/systemone)</option>
+                        </select>
+                        <small>Decision models like Jev (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
                     </div>
-                    <small>Sends a sample relevance question through the decision connection above and shows the raw answer plus the parsed YES/NO (or noul).</small>
-                </div>
-                <div class="marginBot5">
-                    <div id="char_saver_decision_log_button" class="menu_button menu_button_icon">
-                        <i class="fa-solid fa-list-ul"></i>
-                        <span>Open decision log in a new window</span>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
+                        <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
+                        <small>Minimum probability (0..1) for the "noul" answer to confirm an update as a relevant extension.</small>
                     </div>
-                    <small>Opens the decision log in a new window: every decision request with the sent stem/update, the raw answer, noul value and the resulting activation decision.</small>
+                    <div class="marginBot5">
+                        <label for="char_saver_decision_max_tokens">Max tokens</label>
+                        <input id="char_saver_decision_max_tokens" class="text_pole" type="number" min="16" step="16">
+                        <small>Token limit for the decision model's answer.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
+                            <i class="fa-solid fa-vial"></i>
+                            <span>Test decision model</span>
+                        </div>
+                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or noul). The result is also written to the decision log.</small>
+                    </div>
                 </div>
             </div>
 
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>History (Recent Entries)</label>
-                <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
-                    <i class="fa-solid fa-clock-rotate-left"></i>
-                    <span>Open history in a new window</span>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-circle-info"></i> How it works</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
-                <small>Opens the last captured character and update entries in a new window. Entries can be deactivated or deleted directly in the lorebook from there.</small>
-            </div>
-
-            <hr class="sysHR">
-
-            <div class="marginBot5">
-                <label>Info</label>
-                <p class="margin0">
-                    Character Saver automatically creates chat lorebook entries for characters introduced by the AI:
-                </p>
-                <ul class="margin0">
-                    <li><b>Character Creation:</b> Extracts the character name and description, creates a new lorebook entry</li>
-                    <li><b>Character Updates:</b> Appends to "Update for [Name]" or creates separate numbered entries, depending on the setting above</li>
-                    <li>Delimiter blocks are removed from messages after processing</li>
-                </ul>
+                <div class="inline-drawer-content">
+                    <p class="margin0">Character Saver turns delimiter blocks in AI messages into lorebook entries:</p>
+                    <ul class="margin0">
+                        <li><b>Character Creation:</b> extracts the name and description of a new character and creates a lorebook entry for it.</li>
+                        <li><b>Character Updates:</b> appends to the character's update entry or saves separate numbered entries, depending on the setting above.</li>
+                        <li>Successfully processed blocks are removed from the message; failed saves keep the block for a later retry.</li>
+                        <li>With the decision model enabled, new updates stay deactivated until the model confirms them.</li>
+                    </ul>
+                </div>
             </div>
         </div>
     </div>
