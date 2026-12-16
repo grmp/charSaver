@@ -53,7 +53,7 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   No SillyTavern connection profiles, no secret store (`findSecret` needs `allowKeysExposure`),
   no `ConnectionManagerRequestService`. Two modes (`settings.decisionApiMode`, default `auto`):
   - `chat`: POST `{baseUrl}/chat/completions` with OpenAI messages; only an explicit YES activates.
-  - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One/Jev, NanoGPT)
+  - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One, NanoGPT)
     with `{model, questions:{on_character, adds_new_information}, state}` — two atomic
     `noul` questions (one judgment per question, `instructions` reference the state fields via
     backticks) with `criteria:{true, false}` in **both** modes; `state` is an object for

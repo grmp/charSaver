@@ -333,7 +333,7 @@ async function renderSettings() {
                             <option value="decisions">Decisions API (/decisions)</option>
                             <option value="systemone">System One API (/systemone)</option>
                         </select>
-                        <small>Decision models like Jev (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
+                        <small>Decision models (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
@@ -1241,7 +1241,7 @@ function decisionTimeoutSeconds(value) {
  * Resolves how and where the decision request is sent, based on the decision
  * connection's base URL:
  * - base URL ending in /systemone or /decisions (auto): that endpoint directly,
- *   used by decision models like Jev on OpenRouter or NanoGPT
+ *   used by decision models on OpenRouter or NanoGPT
  * - mode 'decisions'/'systemone': {baseUrl}/decisions or {baseUrl}/systemone
  * - mode 'chat' (default): {baseUrl}/chat/completions (OpenAI-compatible)
  */
@@ -1468,7 +1468,7 @@ async function askDecisionModel(characterName, existingStem, updateContent) {
 // URL, model, API key) obvious from the test button.
 const DECISION_ERROR_HINT = 'Check the decision connection above: Base URL, Model and API key. '
     + 'In chat mode "/chat/completions" is appended to the base URL automatically '
-    + '(e.g. use https://openrouter.ai/api/v1). Decision models (e.g. Jev/System One, Decisions API on '
+    + '(e.g. use https://openrouter.ai/api/v1). Decision models (System One, Decisions API on '
     + 'OpenRouter/NanoGPT) are called directly at "/api/v1/systemone" or "/api/v1/decisions" — set the '
     + 'base URL to the API root or to the endpoint itself, and pick the matching API mode.';
 
