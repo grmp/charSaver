@@ -184,14 +184,14 @@ Regression tests can be run with `node --test test/*.test.mjs`.
 1. When the AI generates a message with character introductions
 2. The extension detects the `<!-- new character start` ... `new character end -->` delimiters
 3. Extracts the character name and description
-4. Creates a lorebook entry with the character name as the keyword
+4. Creates a lorebook entry whose activation keywords are the full name plus every name part (first name, nickname, surname, ...), e.g. `Kira 'Kiki' Brandt` activates on `Kira 'Kiki' Brandt`, `Kira`, `Kiki` and `Brandt`
 5. Removes the introduction block from the displayed message
 
 ### Character Updates
 1. When the AI generates a message with character progression/updates
 2. The extension detects the `<!-- update character start` ... `update character end -->` delimiters
 3. Extracts the character name and update content
-4. Appends to "Update for [Name]" or creates "Update [Name] #Number", depending on the selected mode
+4. Appends to "Update for [Name]" or creates "Update [Name] #Number", depending on the selected mode; update entries use the same name-derived keywords as the character entry
 5. Removes the update block from the displayed message
 
 ## Settings

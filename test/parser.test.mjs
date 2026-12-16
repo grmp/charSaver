@@ -206,6 +206,35 @@ test('processing preserves XML for new entries and appended updates and removes 
     assert.equal(calls.chat, 3);
 });
 
+test('activation keys are the full name plus every sensible name part', () => {
+    const { api } = setup();
+    // Spread into this realm: arrays returned from the VM context fail deepEqual's prototype check.
+    const keys = name => [...api.buildActivationKeys(name)];
+    assert.deepEqual(keys("Kira 'Kiki' Brandt"), ["Kira 'Kiki' Brandt", 'Kira', 'Kiki', 'Brandt']);
+    assert.deepEqual(keys('Alice'), ['Alice']);
+    assert.deepEqual(keys('  Mary-Jane   Smith '), ['Mary-Jane   Smith', 'Mary-Jane', 'Mary', 'Jane', 'Smith']);
+    assert.deepEqual(keys("J. O'Brien, Jr."), ["J. O'Brien, Jr.", "O'Brien", 'Jr']);
+    assert.deepEqual(keys('Kira kira KIRA'), ['Kira kira KIRA', 'Kira']);
+    assert.deepEqual(keys('Agent 47'), ['Agent 47', 'Agent', '47']);
+});
+
+test('character and update entries activate on all name parts', async () => {
+    const { api, context, world } = setup();
+    const name = "Kira 'Kiki' Brandt";
+    context.chat.push({ mes: wrap(`<npc name="${name}">Description.</npc>`) });
+    await api.processMessage(0);
+    const characterEntry = Object.values(world.entries).find(e => e.comment === `Character: ${name}`);
+    assert.deepEqual(characterEntry.key, [name, 'Kira', 'Kiki', 'Brandt']);
+
+    const update = `<npc_update name="${name}" timestamp="2025-07-15T07:20">\n- Relationships=\n  - Nick= role=wildcard contestant; trust=tentative\n</npc_update>`;
+    context.chat.push({ mes: wrap(update, true) });
+    await api.processUpdates(1);
+    const updateEntry = Object.values(world.entries).find(e => e.comment === `Update for ${name}`);
+    assert.deepEqual(updateEntry.key, [name, 'Kira', 'Kiki', 'Brandt']);
+    assert.equal(context.chat[0].mes, '');
+    assert.equal(context.chat[1].mes, '');
+});
+
 test('All NPC appends every opening-tag attribute and preserves existing entry settings', async () => {
     const { api, context, world, calls } = setup({}, { Test: { entries: {
         0: { uid: 0, comment: 'All NPC', content: 'name=Existing', constant: true, key: ['custom'] },

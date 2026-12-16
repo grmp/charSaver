@@ -1999,6 +1999,40 @@ function contentContainsBlock(content, block) {
 }
 
 /**
+ * Builds the primary activation keys for a character entry: the full name
+ * first, then every sensible name part (first name, nickname, surname, ...),
+ * so the entry also triggers when the character is mentioned by a short form.
+ * "Kira 'Kiki' Brandt" -> ["Kira 'Kiki' Brandt", "Kira", "Kiki", "Brandt"]
+ */
+function buildActivationKeys(characterName) {
+    const fullName = String(characterName || '').trim();
+    const keys = [];
+    const seen = new Set();
+    const addKey = key => {
+        const normalized = key.toLowerCase();
+        if (key && !seen.has(normalized)) {
+            seen.add(normalized);
+            keys.push(key);
+        }
+    };
+
+    addKey(fullName);
+
+    for (const rawToken of fullName.split(/\s+/)) {
+        // Strip surrounding quotes/punctuation: 'Kiki' -> Kiki, "Brandt." -> Brandt
+        const token = rawToken.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '');
+        if (token.length >= 2) addKey(token);
+        // Hyphenated parts count as their own names too: Mary-Jane -> Mary, Jane
+        for (const part of token.split(/[-‐‑‒–—]/)) {
+            // Single characters are too noisy as activation keys (e.g. "J.")
+            if (part.length >= 2) addKey(part);
+        }
+    }
+
+    return keys;
+}
+
+/**
  * Creates a new lorebook entry for a character
  */
 async function createLorebookEntry(worldName, characterName, description, processing = createProcessingContext()) {
@@ -2036,7 +2070,7 @@ async function createLorebookEntry(worldName, characterName, description, proces
 
             console.log(`[${MODULE_NAME}] Created new entry with UID:`, newEntry.uid);
 
-            newEntry.key = [characterName];
+            newEntry.key = buildActivationKeys(characterName);
             newEntry.keysecondary = [];
             newEntry.content = description;
             newEntry.comment = `Character: ${characterName}`;
@@ -2184,7 +2218,7 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
             } else {
                 // Create new entry
                 const newEntry = createWorldInfoEntry(worldName, worldData);
-                newEntry.key = [characterName]; // Same trigger as character entries
+                newEntry.key = buildActivationKeys(characterName); // Same trigger as character entries
                 newEntry.keysecondary = [];
                 newEntry.content = updateContent;
                 newEntry.comment = separateUpdates ? `Update ${characterName} #${number}` : `Update for ${characterName}`;
@@ -2586,6 +2620,7 @@ if (typeof globalThis !== 'undefined') {
         isPausedForChat,
         setPausedForChat,
         sanitizeWorldName,
+        buildActivationKeys,
         getConfiguredLorebookName,
         setConfiguredLorebookName,
         createLorebookFromInput,
