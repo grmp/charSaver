@@ -9,7 +9,7 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
 ## Basic architecture
 
 - **No build step, no framework.** Pure JavaScript, loaded via `manifest.json`
-  (`"js": "index.js"`). Entry point is `index.js` (~1300 lines, everything in one file).
+  (`"js": "index.js"`). Entry point is `index.js` (all logic in one file).
 - **SillyTavern host APIs** are imported as ES modules from `../../../../script.js`,
   `scripts/world-info.js`, `scripts/events.js`, `scripts/extensions.js`, `scripts/popup.js`.
   In tests these imports are stripped via regex and replaced with VM stubs.
@@ -22,17 +22,25 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
      take precedence over legacy text formats like `Name: X` or `**X**`).
   3. `createLorebookEntry` / `createOrUpdateLorebookEntry` – write the lorebook entry
      (append to `Update for [Name]` or numbered entries `Update [Name] #N`).
-  4. remove successfully processed blocks from `message.mes`, `saveChatConditional()`.
+  4. remove successfully processed blocks from the latest `message.mes` via
+     `applyMessageCleanups()`, then `saveChatConditional()`; stale snapshots must not
+     overwrite edits or regenerations made while asynchronous work was pending. Text-identical
+     block groups with mixed outcomes or changed occurrence counts remain for retry.
 - **Concurrency:** all writes to a lorebook are serialized per lorebook name via
   `queueWorldWrite()` (fresh data via `structuredClone(await loadWorldInfo(...))`).
   The decision request runs outside this lock (`createOrUpdateLorebookEntry`: phase 1 writes
   the possibly deactivated entry in the queue, phase 2 asks the model, activation goes through
-  `activateUpdateEntry` back into the queue with fresh data). In append mode, a confirmation
-  only activates if its own chunk is still the last one in the shared entry — the newest
-  sibling decision wins, as in the sequential flow.
+  `activateUpdateEntry` back into the queue with fresh data). Decision-reviewed updates always
+  use separate numbered entries, even when the saved preference is append mode. Activation uses
+  the saved UID plus comment/content checks, never the current mode setting or a shared append
+  entry, so one update's decision cannot activate or deactivate a sibling.
 - **Pause / chat-switch safety:** `createProcessingContext()` wraps `pauseGeneration` and
   `chatGeneration`. Pausing or switching chats invalidates pending operations; saves already
   running may finish, but no new blocks are removed. Unpausing does not revive aborted work.
+  Duplicate-event guards are qualified by chat generation so an old chat cannot clear a new
+  chat's guard for the same numeric message ID. Guard states compare message content and queue
+  a rerun when a regeneration changes the message during processing. Reruns retain the original
+  processing context, so pause/unpause cannot revive cancelled work.
 
 ## Principles
 
@@ -43,11 +51,18 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   stored individually per character; ambiguous/malformed groups remain in the chat together
   with unsaved elements (retryable).
 - **Handle errors conservatively:** failed saves change neither lorebook nor message;
-  only successfully saved blocks are removed. "All NPC" is maintained as a shared
-  constant entry (order 98, vectorized off).
+  only successfully processed blocks are removed. Retryable decision/activation errors keep
+  the affected block for retry; a clear decision-model NO is final. "All NPC" is maintained
+  as a shared constant entry (order 98, vectorized off).
 - **Duplicate check before saving:** `isDuplicateContent` / `isDuplicateUpdate`
-  compare whitespace-normalized content; word-identical entries are not saved again, but their
-  block counts as processed (the content is already persisted).
+  compare whitespace-normalized content for the same character and exact appended chunks;
+  arbitrary substrings and identical descriptions of different characters are not duplicates.
+  Whole entries ignore all whitespace; appended chunks preserve line boundaries and ignore
+  horizontal whitespace. Active duplicates count as processed. Only deactivated entries marked
+  in `settings.retryableUpdateEntries` are reused for decision retries only when the marker's
+  identity matches the entry's `characterSaverIdentity`; clear NO, manual History actions,
+  stale UID markers and unknown legacy deactivation states remain final. Active duplicates win,
+  then an identity-valid standalone numbered retry, regardless of object iteration order.
 - **Decision model — own connection, no ST dependency:** `settings.decisionConnection`
   (`baseUrl`, `model`, `apiKey` stored in the extension settings; key sent as `Authorization: Bearer`).
   No SillyTavern connection profiles, no secret store (`findSecret` needs `allowKeysExposure`),
@@ -65,23 +80,28 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     `decisionNoulThreshold` (default 0.5) confirms — the reported `noul` is the minimum
     (binding question), `nouls` the individual values.
   - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).
-  Update entries are saved with `disable: true` while the decision model is active and only
+  Reviewed updates are saved as separate numbered entries with `disable: true` and only
   activated on confirmation (the `disable` field is the kill switch in `world-info.js`); the stem
   is captured before the update is written. Only activated entries (no `disable` flag) go into
-  the stem sent to the decision model (`findCharacterStem`) — it sees exactly what the chat prompt
-  sees, deactivated entries are excluded. Decision requests run with a configurable timeout
-  (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController); an abort counts as
-  "not confirmed", like any error. Test option: button "Test decision model" or
-  `CharacterSaver.testDecisionModel()`.
-- **Recent entries / history:** every successful save is logged in `settings.recentEntries`
-  (max. 50, newest first). The "History" button opens the history in a **separate window**
+  the character-specific stem sent to the decision model (`findCharacterStem`); this is not the
+  complete chat prompt. `queueDecision()` serializes decisions per world/UID and fresh reads
+  revalidate UID, comment, content, activation and identity-bound retry state before side effects. A clear NO
+  or manual History action is final and clears `retryableUpdateEntries`; errors, ambiguous
+  answers, cancellation and activation failures keep the block and the retry marker. Decision
+  requests run with a configurable timeout
+  (`decisionTimeoutSeconds`, default 30, clamped 5..300, via AbortController). Test option:
+  button "Test decision model" or `CharacterSaver.testDecisionModel()`.
+- **Recent entries / history:** captured entries are logged in `settings.recentEntries`
+  (max. 50, newest first), with one current row per lorebook/UID; retries and appends update
+  the existing row instead of duplicating it. The "History" button opens the history in a **separate window**
   (`window.open` + `document.write`, fallback: large in-app popup on popup blocker); entries
   can be deactivated (`setRecentEntryDisabled`) or deleted (`deleteRecentEntry` via
-  `deleteWorldInfoEntry`) there.
+  `deleteWorldInfoEntry`) there. Both actions clear the entry's retry marker so pending
+  responses cannot override the manual decision.
 - **Decision log:** every decision request is recorded in `settings.decisionLog` (max. 50,
   newest first): timestamp, kind (`update`/`test`), character, sent stem + update,
   mode/endpoint, raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button
-  (with clear button); `recordDecisionLog` in `askDecisionModel`/`testDecisionModel`.
+  (with clear button); `recordDecisionLog` in `askDecisionModelDetailed`/`testDecisionModel`.
 - **Configuration per chat or per character card:** lorebook selection via
   `chat_metadata.characterSaverWorld` (scope `chat`) or
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<file>`

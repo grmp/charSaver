@@ -15,8 +15,8 @@ A SillyTavern extension that automatically creates chat lorebook entries when th
   - `**John Doe**`
   - `<npc name="John Doe">...</npc>` and `<npc_update name="John Doe">...</npc_update>` inside the configured delimiters
 - Auto-creates a lorebook if none exists (names never contain ":")
-- **Duplicate protection**: Word-identical entries are detected before saving and not stored again (whitespace-only differences still count as identical); the delimiter block is still removed because the content is already in the lorebook
-- **Decision model**: Optionally gates update entries through an LLM reached via the extension's own connection (base URL, model, API key in the extension settings, independent of SillyTavern connection profiles). The update entry is saved deactivated and only activated when the decision LLM confirms that the update is a relevant extension of the existing character
+- **Duplicate protection**: Word-identical entries for the same character and appended update chunks at exact line boundaries are detected before saving. Whole entries ignore all whitespace differences; chunk comparison ignores horizontal whitespace within lines. Arbitrary substrings and identical descriptions of different characters do not count as duplicates
+- **Decision model**: Optionally gates update entries through an LLM reached via the extension's own connection (base URL, model, API key in the extension settings, independent of SillyTavern connection profiles). Every reviewed update is saved as its own deactivated numbered entry and only activated on confirmation. A clear NO is final; errors, timeouts, cancellation, and activation failures mark the entry as retryable and keep the delimiter block. Only explicitly retryable entries are reused; clear NO answers and manual History actions remain final
 - **Recent entries**: A menu entry in the extension settings lists the last captured character/update entries and allows deactivating or deleting them directly in the lorebook
 - Shows toast notifications when characters are added or updated
 
@@ -46,14 +46,14 @@ Example format for new characters:
 Name: John Doe
 **Physical description:** Tall, lean, with short brown hair and blue eyes.
 **Mannerisms:** Speaks slowly, taps his fingers when thinking.
--->
+new character end -->
 
 Example format for character updates:
 <!-- update character start
 Name: John Doe
 **Status update:** John has been promoted to Captain.
 **New equipment:** Now wears a ceremonial sword.
--->
+update character end -->
 ```
 
 ### Adding to Character Cards
@@ -70,7 +70,7 @@ The extension supports flexible formats. Here are examples that will all work:
 Name: Verena Cortez
 Physical description: Early 30s, 170cm, lean build. Dark brown skin, close-cropped hair.
 Mannerisms: Speaks precisely, rarely blinks.
--->
+new character end -->
 ```
 
 ### Format 2: Bolded field labels
@@ -79,7 +79,7 @@ Mannerisms: Speaks precisely, rarely blinks.
 **Name:** Danny Pham
 **Physical description:** Late 20s, round face, short black hair.
 **Occupation:** Junior financial analyst.
--->
+new character end -->
 ```
 
 ### Format 3: Just a bolded name
@@ -87,7 +87,7 @@ Mannerisms: Speaks precisely, rarely blinks.
 <!-- new character start
 **Marcus Doyle**
 A large security supervisor in his late 30s with a shaved head and a noticeable limp.
--->
+new character end -->
 ```
 
 ## Character Update Format
@@ -99,12 +99,14 @@ When updating existing characters, use the update delimiters:
 Name: Verena Cortez
 **Recent events:** Verena has been injured during the mission.
 **Status change:** Currently recovering in the medical bay.
--->
+update character end -->
 ```
 
 By default, new content is appended to an existing "Update for [Name]" entry, or that entry is created if missing.
 
 Enable **Save each update as a separate entry** under **Extensions → Character Saver → Character Updates** to create "Update [Name] #1", "Update [Name] #2", etc. Each update block becomes its own entry. Numbers increase independently for each exact character name in each lorebook.
+
+While the decision model is enabled, separate numbered entries are mandatory and the mode checkbox is locked. Reviewed updates always use numbered entries, even when the saved preference is append mode; the append preference applies again after the decision model is disabled.
 
 The last number is saved in the extension settings, so deleting entries does not reuse their numbers. Existing numbered entries are also checked when choosing the next number. Keep these settings when moving installations to preserve deleted entries' number history; lorebook renames are treated as a new counter scope.
 
@@ -116,7 +118,7 @@ The outer delimiters determine whether content creates a `Character: [Name]` ent
 
 ## NPC XML Tags
 
-An update delimiter block may contain several complete sibling `<npc_update>` (or `<npc>`) elements. Each element is saved for its own character, using the selected append or numbered-entry mode. Keep only whitespace between sibling elements. Ambiguous or malformed groups remain in the message; if an individual save fails, only the unsaved elements remain for retry. Standalone tags still require the configured outer delimiters.
+An update delimiter block may contain several complete sibling `<npc_update>` (or `<npc>`) elements, including self-closing tags. Each element is saved for its own character, using the selected append or numbered-entry mode. Keep only whitespace between sibling elements. Ambiguous or malformed groups remain in the message; if an individual save or decision fails, only the unsaved elements remain for retry. Standalone tags still require the configured outer delimiters.
 
 Names may also be supplied through the `name` attribute of an `npc` or
 `npc_update` tag. The existing comment delimiters are still required and determine
@@ -185,14 +187,16 @@ Regression tests can be run with `node --test test/*.test.mjs`.
 2. The extension detects the `<!-- new character start` ... `new character end -->` delimiters
 3. Extracts the character name and description
 4. Creates a lorebook entry whose activation keywords are the full name plus every name part (first name, nickname, surname, ...), e.g. `Kira 'Kiki' Brandt` activates on `Kira 'Kiki' Brandt`, `Kira`, `Kiki` and `Brandt`
-5. Removes the introduction block from the displayed message
+5. Removes successfully processed introduction blocks from the latest message content without overwriting newer edits
 
 ### Character Updates
 1. When the AI generates a message with character progression/updates
 2. The extension detects the `<!-- update character start` ... `update character end -->` delimiters
 3. Extracts the character name and update content
-4. Appends to "Update for [Name]" or creates "Update [Name] #Number", depending on the selected mode; update entries use the same name-derived keywords as the character entry
-5. Removes the update block from the displayed message
+4. Appends to "Update for [Name]" or creates "Update [Name] #Number", depending on the selected mode; decision-reviewed updates always get their own numbered entry and use the same name-derived keywords as the character entry
+5. Removes successfully processed update blocks from the latest message content without overwriting newer edits or regenerations; retryable errors keep the affected blocks
+
+A changed regeneration event during processing queues a rerun with the latest content and the same processing context; pause/unpause does not revive cancelled work. Groups of text-identical blocks with mixed outcomes remain intact until every occurrence has been processed, preventing cleanup from removing the wrong occurrence.
 
 ## Settings
 
@@ -201,8 +205,8 @@ The extension settings can be found in **Extensions → Character Saver**. The p
 Always visible at the top:
 
 - **Pause for this chat**: Stops new and pending message processing in the current chat (default: off). The setting is saved per chat and restored when switching chats or reloading. Unsaved delimiter blocks remain in the messages; a save already in progress may finish, and only its successfully saved blocks are removed. A lorebook creation already in progress may finish too: the book stays selected in the same chat, while entry processing remains cancelled. Unpausing allows future messages to be processed and does not automatically replay skipped messages or restart cancelled work.
-- **History** (button): Opens the last captured character/update entries (newest first, up to 50) in a standalone window. Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook. If the popup blocker prevents the window, the list is shown as a large in-app popup instead
-- **Decision log** (button): Opens a standalone window with the decision log (up to 50 entries, newest first): every decision request with timestamp, character, mode/endpoint, the sent stem + update (expandable), the raw answer, the noul value, errors, and whether the update entry was activated (CONFIRMED / NOT CONFIRMED). Includes a "Clear log" button. Test-button calls are logged as kind `test`
+- **History** (button): Opens the last captured character/update entries (newest first, up to 50) in a standalone window. Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook. Manual actions clear the retry state and cannot be overridden by a pending decision response. If the popup blocker prevents the window, the list is shown as a large in-app popup instead
+- **Decision log** (button): Opens a standalone window with the decision log (up to 50 entries, newest first): every decision request with timestamp, character, mode/endpoint, the sent stem + update (expandable), the raw answer, the noul value, errors, and whether the model confirmed the update (CONFIRMED / NOT CONFIRMED). A confirmation can still be followed by a failed activation, in which case the block remains for retry. Includes a "Clear log" button. Test-button calls are logged as kind `test`
 
 **Lorebook** section:
 
@@ -217,13 +221,13 @@ Always visible at the top:
 
 **Character Updates** section:
 
-- **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off)
+- **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off). Required and locked while the decision model is enabled; reviewed updates always use numbered entries
 - **Start delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
 - **End delimiter**: Marks the end of a character update (default: `update character end -->`)
 
 **Decision Model** section:
 
-- **Review updates with a decision model**: When enabled, every update entry is first saved deactivated (`disable`). The extension then asks the decision LLM (via its own connection, see below) whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on confirmation is the entry activated. Errors or a missing connection leave the entry deactivated. (default: off)
+- **Review updates with a decision model**: When enabled, every update is first saved as its own numbered entry, deactivated (`disable`), with a unique `characterSaverIdentity`. The extension then asks the decision LLM (via its own connection, see below) whether the update is a relevant extension of the existing character (the character entry plus its previous updates). Only on confirmation is that entry activated by its saved UID. Decisions for one UID are serialized and revalidate fresh entry state; different UIDs remain parallel. A clear NO is final and removes the block. Errors, ambiguous answers, timeouts, cancellation, missing connections, and activation failures mark the entry as retryable and keep the block. A retry marker is accepted only when its identity matches the entry, so a deleted UID cannot pass retry permission to a replacement. Clear NO answers, manual History actions, and legacy entries without a matching identity-bound marker remain final. (default: off)
 - **Connection** (own mini connection manager, independent of SillyTavern's connection profiles and secret store — the API key is stored in the extension settings):
   - **Base URL**: API root, e.g. `https://openrouter.ai/api/v1` or `https://api.nano-gpt.com/api/v1`. A URL ending in `/systemone` or `/decisions` is used as that endpoint directly (auto mode).
   - **Model**: e.g. `jev-latest`
@@ -231,7 +235,7 @@ Always visible at the top:
 - **API mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The questions sent are two atomic `noul`s ("on_character / adds_new_information, each with criteria true/false") with the character stem + proposed update as `state` (object for `systemone`, labeled string for `decisions`); the update is confirmed only if every answer's `noul` probability reaches the threshold. The stem is capped at 4000 chars in the prompt (full stem stays in the decision log)
 - **Activation threshold (noul)**: Minimum `noul` probability (0..1) per question to confirm an update as relevant — every question must reach it (default: 0.5; calibrate on your own data via the decision log, which also shows the per-question values)
 - **Max tokens**: Maximum tokens for chat-mode decision requests (default: 512)
-- **Request timeout (seconds)**: Aborts a pending decision request after this many seconds (default: 30, range 5–300). A timed-out update stays deactivated, like other errors
+- **Request timeout (seconds)**: Aborts a pending decision request after this many seconds (default: 30, range 5–300). A timed-out block stays in the message for retry and its deactivated entry is reused
 - **Test decision model**: Sends a sample relevance question ("is this update a relevant extension of the character?") through the decision connection and shows the connection (base URL, model, key status), mode, endpoint, the raw LLM answer plus the parsed YES/NO (or noul). On failure the full error chain (e.g. `Not Found`) and a configuration hint are shown
 
 **How it works** section: short summary of the processing flow (character creation, updates, block removal, decision-model gating).
@@ -257,6 +261,7 @@ The extension will automatically create a lorebook for your chat if one doesn't 
 ### Character updates not appearing
 
 - Verify the AI is using the correct update delimiters: `<!-- update character start` and `update character end -->`
+- If the decision model is enabled, check the **Decision log** and **History**. Retryable errors keep the block in the message; a clear NO leaves a deactivated entry in History
 - The lorebook UI may need to be refreshed (toggle the lorebook panel) to see new update entries
 - Check the browser console for [CharacterSaver] logs showing successful updates
 

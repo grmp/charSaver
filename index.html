@@ -88,7 +88,7 @@
                             <input id="char_saver_separate_update_entries" type="checkbox">
                             <span>Save each update as a separate entry</span>
                         </label>
-                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted.</small>
+                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Required while the decision model is enabled; reviewed updates always use separate numbered entries.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_update_start_delimiter">Start delimiter</label>
@@ -114,7 +114,7 @@
                             <input id="char_saver_use_decision_model" type="checkbox">
                             <span>Review updates with a decision model</span>
                         </label>
-                        <small>Update entries are saved deactivated and only activated once the decision model confirms that the update is a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). Errors or a missing connection leave the entry deactivated.</small>
+                        <small>Updates are saved as separate numbered entries, deactivated, and only activated once the decision model confirms a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). A clear NO or manual History action is final; errors, timeouts, cancellation, or activation failures keep the block for retry. Only explicitly retryable entries are reused.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
@@ -154,7 +154,7 @@
                     <div class="marginBot5">
                         <label for="char_saver_decision_timeout">Request timeout (seconds)</label>
                         <input id="char_saver_decision_timeout" class="text_pole" type="number" min="5" max="300" step="5">
-                        <small>Abort a decision request after this many seconds. A timed-out update stays deactivated, like other errors.</small>
+                        <small>Abort a decision request after this many seconds. A timed-out block stays in the message for retry; its deactivated entry is reused.</small>
                     </div>
                     <div class="marginBot5">
                         <div id="char_saver_test_decision_model" class="menu_button menu_button_icon">
@@ -176,8 +176,8 @@
                     <ul class="margin0">
                         <li><b>Character Creation:</b> extracts the name and description of a new character and creates a lorebook entry for it.</li>
                         <li><b>Character Updates:</b> appends to the character's update entry or saves separate numbered entries, depending on the setting above.</li>
-                        <li>Successfully processed blocks are removed from the message; failed saves keep the block for a later retry.</li>
-                        <li>With the decision model enabled, new updates stay deactivated until the model confirms them.</li>
+                        <li>Successfully processed blocks are removed from the message; failed saves and retryable decision errors keep the block for a later retry.</li>
+                        <li>With the decision model enabled, each update gets a separate numbered entry and stays deactivated until confirmed. A clear NO is final; errors keep the block for retry.</li>
                     </ul>
                 </div>
             </div>

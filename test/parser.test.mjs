@@ -175,6 +175,16 @@ for (const update of [false, true]) {
     });
 }
 
+test('legacy name parsing does not mistake Surname or Username for Name', () => {
+    const env = setup();
+    for (const parse of [env.api.parseCharacterBlock, env.api.parseUpdateBlock]) {
+        const update = parse === env.api.parseUpdateBlock;
+        assert.equal(parse(wrap('Surname: Smith\nDescription.', update)), null);
+        assert.equal(parse(wrap('Username: alice\nDescription.', update)), null);
+        assert.equal(parse(wrap('Character Name: Alice\nDescription.', update)).name, 'Alice');
+    }
+});
+
 test('processing preserves XML for new entries and appended updates and removes triggered blocks', async () => {
     const { api, context, world, calls } = setup();
     const npc = '<npc role="captain" name="Alice">\n  **Wrong**\n  Description.\n</npc>';
@@ -274,6 +284,90 @@ test('failed character save preserves message and registry for retry', async () 
     await api.processMessage(0);
     assert.equal(world.entries[1].content, 'Known NPC=\nname=Test, color=#fffff, sex=male');
     assert.equal(context.chat[0].mes, '');
+});
+
+test('character cleanup preserves edits made while the save is pending', async () => {
+    const env = setup();
+    const save = env.context.saveWorldInfo;
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    env.context.saveWorldInfo = async (...args) => {
+        saveStarted.resolve();
+        await finishSave.promise;
+        return save(...args);
+    };
+    const original = wrap('<npc name="Alice">Description.</npc>');
+    env.context.chat.push({ mes: `Before\n${original}` });
+    const pending = env.api.processMessage(0);
+    await saveStarted.promise;
+    env.context.chat[0].mes = `Edited\n${original}`;
+    finishSave.resolve();
+    await pending;
+    assert.equal(env.context.chat[0].mes, 'Edited');
+});
+
+test('update cleanup does not overwrite a regeneration during the decision request', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    const requestStarted = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        requestStarted.resolve();
+        return answer.promise;
+    };
+    const original = wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true);
+    env.context.chat.push({ mes: original });
+    const pending = env.api.processUpdates(0);
+    await requestStarted.promise;
+    env.context.chat[0].mes = 'Regenerated text';
+    answer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await pending;
+    assert.equal(env.context.chat[0].mes, 'Regenerated text');
+    assert.equal(env.calls.chat, 0);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, false);
+});
+
+test('cleanup does not remove the wrong occurrence of identical character blocks', async () => {
+    const env = setup();
+    const save = env.context.saveWorldInfo;
+    let attempts = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        attempts++;
+        if (attempts === 1) throw new Error('first save failed');
+        return save(...args);
+    };
+    const block = wrap('<npc name="Alice">Description.</npc>');
+    const original = `${block}\n${block}`;
+    env.context.chat.push({ mes: original });
+    await env.api.processMessage(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(Object.values(env.world.entries).filter(e => e.comment === 'Character: Alice').length, 1);
+
+    await env.api.processMessage(0);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(Object.values(env.world.entries).filter(e => e.comment === 'Character: Alice').length, 1);
+});
+
+test('cleanup preserves identical update occurrences until all are processed', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    let requests = 0;
+    env.context.__fetchResponder = () => {
+        requests++;
+        if (requests === 1) throw new Error('first decision failed');
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    };
+    const block = wrap('<npc_update name="Alice">Same update.</npc_update>', true);
+    const original = `${block}\n${block}`;
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(requests, 2);
+    assert.equal(env.world.entries[0].disable, false);
+
+    await env.api.processUpdates(0);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(requests, 2);
+    assert.equal(Object.keys(env.world.entries).length, 1);
 });
 
 test('standalone XML does not trigger detection, saving, or removal', async () => {
@@ -487,6 +581,62 @@ test('siblings support custom delimiters, mixed tag case, quoted angles and repe
     await env.api.processUpdates(0);
     assert.deepEqual(Object.values(env.world.entries).map(e => e.content), parts);
     assert.deepEqual(Object.values(env.world.entries).map(e => e.comment), ['Update Alice #1', 'Update Alice #2']);
+});
+
+test('self-closing NPC update siblings are saved individually', async () => {
+    const env = setup({ separateUpdateEntries: true });
+    const parts = ['<npc_update name="Alice"/>', '<npc_update name="Bob" role="scout"/>'];
+    env.context.chat.push({ mes: wrap(parts.join('\n'), true) });
+    await env.api.processUpdates(0);
+    assert.deepEqual(Object.values(env.world.entries).map(entry => entry.content), parts);
+    assert.deepEqual(Object.values(env.world.entries).map(entry => entry.comment), ['Update Alice #1', 'Update Bob #1']);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a malformed single update remains in the message and reports a failure', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args) };
+    const original = wrap('<npc_update name="Alice">Unclosed', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /Could not fully process 1 update block/);
+});
+
+test('legacy prose containing a literal NPC tag name remains supported', async () => {
+    const env = setup();
+    const content = 'Name: Alice\nLiteral <npc syntax is discussed here.';
+    env.context.chat.push({ mes: wrap(content, true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.world.entries[0].content, content);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a self-closing tag followed by a malformed NPC tag remains unprocessed', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args) };
+    const original = wrap('<npc_update name="Alice"/>\n<npc_update name="Bob"', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
+});
+
+test('a bare malformed NPC tag after a self-closing element remains unprocessed', async () => {
+    const env = setup();
+    const warnings = [];
+    env.context.toastr = { warning: (...args) => warnings.push(args) };
+    const original = wrap('<npc_update name="Alice"/>\n<npc_update broken', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(warnings.length, 1);
 });
 
 test('partial failure keeps only unsaved siblings for retry and preserves other failed blocks', async () => {
@@ -1164,11 +1314,40 @@ test('whitespace-only differences still count as word-identical duplicates', asy
     const env = setup();
     assert.equal(env.api.normalizeForDuplicateCheck('  a \n b\tc '), 'a b c');
     env.world.entries[0] = { uid: 0, comment: 'Update for Alice', content: '<npc_update name="Alice">Line one.\nLine two.</npc_update>' };
+    env.world.entries[1] = { uid: 1, comment: 'Character: Alice', content: 'Line one.\nLine two.' };
     assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line two.</npc_update>'), true);
     assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', '<npc_update name="Alice">Line one. Line three.</npc_update>'), false);
     assert.equal(env.api.isDuplicateUpdate(env.world, 'Bob', '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), false);
-    assert.equal(env.api.isDuplicateContent(env.world, 'unrelated'), false);
-    assert.equal(env.api.isDuplicateContent(env.world, '<npc_update name="Alice">Line one.\nLine two.</npc_update>'), true);
+    assert.equal(env.api.isDuplicateContent(env.world, 'Alice', 'unrelated'), false);
+    assert.equal(env.api.isDuplicateContent(env.world, 'Alice', 'Line one. Line two.'), true);
+    assert.equal(env.api.isDuplicateContent(env.world, 'Bob', 'Line one. Line two.'), false);
+});
+
+test('character duplicate checks do not discard a different name with the same description', async () => {
+    const env = setup();
+    env.context.chat.push({ mes: `${wrap('Name: Alice\nDescription.')}\n${wrap('Name: Bob\nDescription.')}` });
+    await env.api.processMessage(0);
+    const entries = Object.values(env.world.entries);
+    assert.ok(entries.some(entry => entry.comment === 'Character: Alice'));
+    assert.ok(entries.some(entry => entry.comment === 'Character: Bob'));
+    assert.equal(entries.find(entry => entry.comment === 'All NPC').content, 'Known NPC=\nname=Alice\nname=Bob');
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('update duplicate checks reject arbitrary substrings but accept exact chunks', async () => {
+    const env = setup();
+    const existing = 'Name: Alice\nStatus: happy only temporarily';
+    const distinct = 'Name: Alice\nStatus: happy';
+    env.world.entries[0] = { uid: 0, comment: 'Update for Alice', content: existing };
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', distinct), false);
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', distinct), true);
+    assert.equal(env.world.entries[0].content, `${existing}\n${distinct}`);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', distinct), true);
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', distinct), true);
+    assert.equal(env.calls.save, 1);
+    env.world.entries[0].content = 'First.\nName: Alice\nStatus:  happy';
+    assert.equal(env.api.isDuplicateUpdate(env.world, 'Alice', 'Name: Alice\nStatus: happy'), true);
 });
 
 test('word-identical update is stored only once and does not advance counters (separate mode)', async () => {
@@ -1197,8 +1376,9 @@ test('decision model YES activates the update entry; prompt contains stem and up
     env.context.__decisionAnswer = 'YES';
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
     await env.api.processUpdates(0);
-    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.equal(updateEntry.disable, false);
+    assert.equal(Object.values(env.world.entries).some(e => e.comment === 'Update for Alice'), false);
     assert.equal(env.context.__fetchCalls.length, 1);
     const call = env.context.__fetchCalls[0];
     assert.equal(call.url, 'https://openrouter.ai/api/v1/chat/completions');
@@ -1240,32 +1420,248 @@ test('decision model prompt stem excludes deactivated entries', async () => {
     assert.match(userContent, /Learns to fly\./);
 });
 
-test('decision model NO, non-YES or API error keeps the update entry deactivated', async () => {
-    for (const answer of ['NO', 'Maybe', 'error']) {
+test('decision model clear NO is final and removes the block', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'NO';
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Rejected update.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
+    assert.equal(updateEntry.disable, true);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries[0].disabled, true);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('ambiguous answers and API errors keep the update block for retry', async () => {
+    for (const answer of ['Maybe', 'error']) {
         const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
         if (answer === 'error') {
             env.context.__fetchResponder = async () => { throw new Error('api down'); };
         } else {
             env.context.__decisionAnswer = answer;
         }
-        env.context.chat.push({ mes: wrap(`<npc_update name="Alice">Update ${answer}.</npc_update>`, true) });
+        const original = wrap(`<npc_update name="Alice">Update ${answer}.</npc_update>`, true);
+        env.context.chat.push({ mes: original });
         await env.api.processUpdates(0);
-        const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+        const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
         assert.equal(updateEntry.disable, true);
         assert.equal(env.context.extension_settings.characterSaver.recentEntries[0].disabled, true);
-        assert.equal(env.context.chat[0].mes, '');
+        assert.equal(env.context.chat[0].mes, original);
+        assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].confirmed, false);
     }
 });
 
-test('decision model without a configured connection stays deactivated and makes no request', async () => {
+test('decision model without a configured connection keeps the block for retry', async () => {
     const env = setup({ useDecisionModel: true });
-    env.context.chat.push({ mes: wrap('<npc_update name="Alice">First.</npc_update>', true) });
+    const original = wrap('<npc_update name="Alice">First.</npc_update>', true);
+    env.context.chat.push({ mes: original });
     await env.api.processUpdates(0);
     assert.equal(env.context.__fetchCalls, undefined);
-    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update for Alice').disable, true);
+    assert.equal(Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1').disable, true);
+    assert.equal(env.context.chat[0].mes, original);
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, false);
     assert.match(result.error, /Base URL/);
+});
+
+test('decision error retry reuses the deactivated entry without advancing its counter', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const original = wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true);
+    env.context.__fetchResponder = async () => { throw new Error('temporary outage'); };
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    const pending = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
+    assert.equal(pending.disable, true);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(env.context.__fetchCalls.length, 1);
+
+    env.context.__fetchResponder = null;
+    env.context.__decisionAnswer = 'YES';
+    await env.api.processUpdates(0);
+    const updates = Object.values(env.world.entries).filter(e => e.comment.startsWith('Update Alice'));
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].uid, pending.uid);
+    assert.equal(updates[0].disable, false);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries.filter(e => e.uid === pending.uid).length, 1);
+});
+
+test('identity-bound retry state survives a settings and lorebook reload', async () => {
+    const first = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    first.context.__fetchResponder = async () => { throw new Error('temporary outage'); };
+    assert.equal(await first.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Persistent retry.'), false);
+    const pending = first.world.entries[0];
+    const identity = pending.characterSaverIdentity;
+    assert.equal(typeof identity, 'string');
+
+    const restarted = setup(
+        structuredClone(first.context.extension_settings.characterSaver),
+        structuredClone(first.worlds)
+    );
+    restarted.context.__decisionAnswer = 'YES';
+    assert.equal(await restarted.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Persistent retry.'), true);
+    assert.equal(restarted.world.entries[0].uid, pending.uid);
+    assert.equal(restarted.world.entries[0].characterSaverIdentity, identity);
+    assert.equal(restarted.world.entries[0].disable, false);
+    assert.equal(Object.keys(restarted.context.extension_settings.characterSaver.retryableUpdateEntries).length, 0);
+});
+
+test('legacy markers without an entry identity remain final', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, retryableUpdateEntries: { '["Test","0"]': true } }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update for Alice', content: 'Rejected first.\nPending second.', disable: true },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Pending second.'), true);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.world.entries[0].disable, true);
+});
+
+test('a stale retry marker cannot authorize a replacement entry with another identity', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, retryableUpdateEntries: {
+        '["Test","0"]': { identity: 'deleted-old-entry' },
+    } }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update Alice #1', content: 'Pending second.', disable: true, characterSaverIdentity: 'replacement-entry' },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Pending second.'), true);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.world.entries[0].disable, true);
+    assert.equal(Object.keys(env.context.extension_settings.characterSaver.retryableUpdateEntries).length, 0);
+});
+
+test('duplicate selection prefers the identity-valid retry over an older final whole match', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, retryableUpdateEntries: {
+        '["Test","1"]': { identity: 'retry-current' },
+    } }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update Alice #1', content: 'Same update.', disable: true, characterSaverIdentity: 'final-old' },
+        1: { uid: 1, comment: 'Update Alice #2', content: 'Same update.', disable: true, characterSaverIdentity: 'retry-current' },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Same update.'), true);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    assert.equal(env.world.entries[0].disable, true);
+    assert.equal(env.world.entries[1].disable, false);
+});
+
+test('an identity-valid shared entry is left for manual review instead of activated as a whole', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn, retryableUpdateEntries: {
+        '["Test","0"]': { identity: 'shared-current' },
+    } }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update for Alice', content: 'Rejected first.\nPending second.', disable: true, characterSaverIdentity: 'shared-current' },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Pending second.'), false);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.world.entries[0].disable, true);
+    assert.equal(Object.keys(env.context.extension_settings.characterSaver.retryableUpdateEntries).length, 1);
+});
+
+test('an unknown deactivated legacy entry remains final and is not reactivated', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update for Alice', content: 'Pending second.', disable: true },
+    } } });
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Pending second.'), true);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.world.entries[0].disable, true);
+});
+
+test('a clear NO remains final when the identical block reappears', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'NO';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Rejected update.'), true);
+    assert.equal(env.world.entries[0].disable, true);
+    assert.equal(Object.keys(env.context.extension_settings.characterSaver.retryableUpdateEntries).length, 0);
+
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Rejected update.'), true);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.world.entries[0].disable, true);
+});
+
+test('manual deactivation during a decision cannot be overridden by a later YES', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const requestStarted = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        requestStarted.resolve();
+        return answer.promise;
+    };
+    const pending = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Manual kill switch.');
+    await requestStarted.promise;
+    const uid = Object.values(env.world.entries)[0].uid;
+    assert.equal(await env.api.setRecentEntryDisabled('Test', uid, true), true);
+    answer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    assert.equal(await pending, true);
+    assert.equal(env.world.entries[uid].disable, true);
+    assert.equal(Object.keys(env.context.extension_settings.characterSaver.retryableUpdateEntries).length, 0);
+});
+
+test('concurrent identical reviews cannot overturn a clear NO', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const load = env.context.loadWorldInfo;
+    const firstRequestStarted = deferred();
+    const secondRead = deferred();
+    const firstAnswer = deferred();
+    let loads = 0;
+    let requests = 0;
+    env.context.loadWorldInfo = async (...args) => {
+        loads++;
+        if (loads === 3) secondRead.resolve();
+        return load(...args);
+    };
+    env.context.__fetchResponder = () => {
+        requests++;
+        if (requests === 1) {
+            firstRequestStarted.resolve();
+            return firstAnswer.promise;
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    };
+
+    const first = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Identical update.');
+    await firstRequestStarted.promise;
+    const second = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Identical update.');
+    await secondRead.promise;
+    firstAnswer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'NO' } }] }) });
+    assert.equal(await first, true);
+    assert.equal(await second, true);
+    assert.equal(requests, 1);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.world.entries[0].disable, true);
+});
+
+test('activation save failure keeps the block and retries the same entry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'YES';
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 2) throw new Error('activation save failed');
+        return save(...args);
+    };
+    const original = wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    const pending = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
+    assert.equal(pending.disable, true);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(saves, 2);
+
+    env.context.saveWorldInfo = save;
+    await env.api.processUpdates(0);
+    const updates = Object.values(env.world.entries).filter(e => e.comment.startsWith('Update Alice'));
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].uid, pending.uid);
+    assert.equal(updates[0].disable, false);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
 });
 
 test('decision model gates separate numbered update entries individually', async () => {
@@ -1341,6 +1737,9 @@ test('settings render exposes the decision connection fields and the recent entr
     assert.ok(drawer.innerHTML.includes('char_saver_decision_base_url'));
     const toggle = env.element('char_saver_use_decision_model');
     assert.equal(toggle.checked, true);
+    const separate = env.element('char_saver_separate_update_entries');
+    assert.equal(separate.checked, true);
+    assert.equal(separate.disabled, true);
     const baseUrl = env.element('char_saver_decision_base_url');
     assert.equal(baseUrl.value, 'https://openrouter.ai/api/v1/systemone');
     assert.equal(env.element('char_saver_decision_model').value, 'jev-latest');
@@ -1358,6 +1757,8 @@ test('settings render exposes the decision connection fields and the recent entr
     toggle.checked = false;
     toggle.listeners.change();
     assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
+    assert.equal(separate.checked, false);
+    assert.equal(separate.disabled, false);
 
     assert.ok(drawer.innerHTML.includes('char_saver_decision_log_button'));
 
@@ -1395,6 +1796,118 @@ test('duplicate MESSAGE_RECEIVED events for one message save each block only onc
     assert.equal(env.world.entries[2].content, update);
     assert.equal(env.calls.save, 2);
     assert.equal(env.context.chat[0].mes, '');
+});
+
+test('an old chat completion cannot clear a new chat’s duplicate-event guard', async () => {
+    const env = setup({}, { Old: { entries: {} }, New: { entries: {} } });
+    env.context.world_names.push('Old', 'New');
+    const load = env.context.loadWorldInfo;
+    const save = env.context.saveWorldInfo;
+    const oldSaveStarted = deferred();
+    const finishOldSave = deferred();
+    const newSaveStarted = deferred();
+    const finishNewSave = deferred();
+    let newLoads = 0;
+    env.context.loadWorldInfo = async name => {
+        if (name === 'New') newLoads++;
+        return load(name);
+    };
+    env.context.saveWorldInfo = async (name, ...args) => {
+        if (name === 'Old') {
+            oldSaveStarted.resolve();
+            await finishOldSave.promise;
+        }
+        if (name === 'New') {
+            newSaveStarted.resolve();
+            await finishNewSave.promise;
+        }
+        return save(name, ...args);
+    };
+
+    env.context.chat_metadata = { characterSaverWorld: 'Old', world_info: 'Old' };
+    env.context.chat = [{ mes: wrap('<npc name="OldNPC">Old</npc>') }];
+    const oldPending = env.handlers.message(0);
+    await oldSaveStarted.promise;
+
+    env.context.chat_metadata = { characterSaverWorld: 'New', world_info: 'New' };
+    env.context.chat = [{ mes: wrap('<npc name="NewNPC">New</npc>') }];
+    await env.handlers.chat();
+    const newPending = env.handlers.message(0);
+    await newSaveStarted.promise;
+
+    finishOldSave.resolve();
+    await oldPending;
+    const duplicate = env.handlers.message(0);
+    finishNewSave.resolve();
+    await Promise.all([newPending, duplicate]);
+
+    assert.equal(newLoads, 1);
+    assert.deepEqual(Object.values(env.worlds.New.entries).map(entry => entry.comment), ['Character: NewNPC', 'All NPC']);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a changed regeneration during processing triggers a rerun with the latest content', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const firstRequestStarted = deferred();
+    const firstAnswer = deferred();
+    let requests = 0;
+    env.context.__fetchResponder = () => {
+        requests++;
+        if (requests === 1) {
+            firstRequestStarted.resolve();
+            return firstAnswer.promise;
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    };
+    const alice = wrap('<npc_update name="Alice">Alice update.</npc_update>', true);
+    const bob = wrap('<npc_update name="Bob">Bob update.</npc_update>', true);
+    env.context.chat.push({ mes: alice });
+    const first = env.handlers.message(0);
+    await firstRequestStarted.promise;
+
+    env.context.chat[0].mes = `${alice}\n${bob}`;
+    await env.handlers.message(0);
+    firstAnswer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await first;
+
+    assert.deepEqual(Object.values(env.world.entries).map(entry => entry.comment), ['Update Alice #1', 'Update Bob #1']);
+    assert.equal(env.world.entries[0].disable, false);
+    assert.equal(env.world.entries[1].disable, false);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(requests, 2);
+});
+
+test('quick pause and unpause does not revive a queued regeneration rerun', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const firstRequestStarted = deferred();
+    const firstAnswer = deferred();
+    let requests = 0;
+    env.context.__fetchResponder = () => {
+        requests++;
+        if (requests === 1) {
+            firstRequestStarted.resolve();
+            return firstAnswer.promise;
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    };
+    const alice = wrap('<npc_update name="Alice">Alice update.</npc_update>', true);
+    const bob = wrap('<npc_update name="Bob">Bob update.</npc_update>', true);
+    env.context.chat.push({ mes: alice });
+    const first = env.handlers.message(0);
+    await firstRequestStarted.promise;
+    env.context.chat[0].mes = `${alice}\n${bob}`;
+    await env.handlers.message(0);
+
+    env.api.setPausedForChat(true);
+    env.api.setPausedForChat(false);
+    firstAnswer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await first;
+
+    assert.equal(requests, 1);
+    assert.equal(env.context.chat[0].mes, `${alice}\n${bob}`);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, true);
 });
 
 test('separate mode: duplicate concurrent events create only one numbered entry', async () => {
@@ -1509,7 +2022,7 @@ test('decision model works through the real MESSAGE_RECEIVED event path (chat mo
     env.context.__decisionAnswer = 'YES';
     env.context.chat.push({ mes: wrap('<npc name="Alice">Stem.</npc>') + '\n' + wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
     await env.handlers.message(0);
-    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    const updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.equal(updateEntry.disable, false);
     assert.equal(env.context.__fetchCalls.length, 1);
     assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
@@ -1759,7 +2272,7 @@ test('decision gating through the event path uses the systemone endpoint and thr
     env.context.__noul = 0.9;
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to fly.</npc_update>', true) });
     await env.handlers.message(0);
-    let updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    let updateEntry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.equal(updateEntry.disable, false);
     assert.equal(env.context.__fetchCalls.length, 1);
     assert.equal(env.context.__fetchCalls[0].url, 'https://openrouter.ai/api/v1/systemone');
@@ -1771,7 +2284,7 @@ test('decision gating through the event path uses the systemone endpoint and thr
     env2.context.__noul = 0.9;
     env2.context.chat.push({ mes: wrap('<npc_update name="Alice">Learns to swim.</npc_update>', true) });
     await env2.handlers.message(0);
-    updateEntry = Object.values(env2.world.entries).find(e => e.comment === 'Update for Alice');
+    updateEntry = Object.values(env2.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.equal(updateEntry.disable, true);
 });
 
@@ -2014,7 +2527,7 @@ test('a failed update save warns via toast and keeps the block', async () => {
     await env.api.processUpdates(0);
     assert.equal(env.context.chat[0].mes, original);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0][0], /Could not save 1 update block/);
+    assert.match(warnings[0][0], /Could not fully process 1 update block/);
 });
 
 // --- Stage 1: ask timing, decline memory, decision timeout, name collisions -
@@ -2057,7 +2570,7 @@ test('the lorebook ask happens only for messages with blocks, at most once', asy
     assert.equal(env.context.chat[2].mes, '');
 });
 
-test('decision requests time out and leave the update deactivated', async () => {
+test('decision requests time out and keep the update block for retry', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
     env.context.AbortController = class {
         constructor() { this.signal = { aborted: false }; }
@@ -2073,14 +2586,15 @@ test('decision requests time out and leave the update deactivated', async () => 
         }
         return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) };
     };
-    env.context.chat.push({ mes: wrap('<npc_update name="Alice">Slow.</npc_update>', true) });
+    const original = wrap('<npc_update name="Alice">Slow.</npc_update>', true);
+    env.context.chat.push({ mes: original });
     await env.api.processUpdates(0);
-    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.equal(entry.disable, true);
     const log = env.context.extension_settings.characterSaver.decisionLog;
     assert.match(log[0].error, /timed out after 30s/);
     assert.equal(log[0].confirmed, false);
-    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.chat[0].mes, original);
 });
 
 test('the decision timeout setting renders and clamps to 5..300 seconds', async () => {
@@ -2132,12 +2646,14 @@ test('a pending decision request does not block other lorebook writes', async ()
     await new Promise(resolve => setImmediate(resolve));
 
     // The update entry is already saved (deactivated) while the decision hangs.
-    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
     assert.ok(entry, 'the entry must be saved before the decision answers');
     assert.equal(entry.disable, true);
 
     // Another write to the same lorebook completes while the decision pends.
-    assert.equal(await env.api.setRecentEntryDisabled('Test', entry.uid, true), true);
+    env.context.chat.push({ mes: wrap('<npc name="Bob">Bob stem.</npc>') });
+    await env.api.processMessage(1);
+    assert.ok(Object.values(env.world.entries).some(e => e.comment === 'Character: Bob'));
     assert.equal(env.world.entries[entry.uid].disable, true);
 
     gate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
@@ -2146,32 +2662,95 @@ test('a pending decision request does not block other lorebook writes', async ()
     assert.equal(env.context.chat[0].mes, '');
 });
 
-test('append mode: a later sibling decision governs the shared update entry', async () => {
+test('pausing during a decision preserves the block and allows a clean retry', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    const requestStarted = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        requestStarted.resolve();
+        return answer.promise;
+    };
+    const original = wrap('<npc_update name="Alice">Slow update.</npc_update>', true);
+    env.context.chat.push({ mes: original });
+    const pending = env.api.processUpdates(0);
+    await requestStarted.promise;
+    env.api.setPausedForChat(true);
+    answer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    await pending;
+    const entry = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
+    assert.equal(entry.disable, true);
+    assert.equal(env.context.chat[0].mes, original);
+
+    env.api.setPausedForChat(false);
+    env.context.__fetchResponder = null;
+    env.context.__decisionAnswer = 'YES';
+    await env.api.processUpdates(0);
+    const updates = Object.values(env.world.entries).filter(e => e.comment.startsWith('Update Alice'));
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].uid, entry.uid);
+    assert.equal(updates[0].disable, false);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('decision-reviewed updates stay isolated when the append preference is off', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    env.context.__decisionAnswer = 'NO';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'First update.'), true);
+    env.context.__decisionAnswer = 'YES';
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Second update.'), true);
+
+    const first = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #1');
+    const second = Object.values(env.world.entries).find(e => e.comment === 'Update Alice #2');
+    assert.equal(first.content, 'First update.');
+    assert.equal(first.disable, true);
+    assert.equal(second.content, 'Second update.');
+    assert.equal(second.disable, false);
+    assert.equal(Object.values(env.world.entries).some(e => e.comment === 'Update for Alice'), false);
+});
+
+test('changing settings during a decision does not change its activation target', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
+    await vm.runInContext('renderSettings()', env.context);
+    const requestStarted = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        requestStarted.resolve();
+        return answer.promise;
+    };
+    const pending = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Pending update.');
+    await requestStarted.promise;
+    const toggle = env.element('char_saver_use_decision_model');
+    toggle.checked = false;
+    toggle.listeners.change();
+    answer.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
+    assert.equal(await pending, true);
+    assert.equal(env.context.extension_settings.characterSaver.useDecisionModel, false);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, false);
+});
+
+test('concurrent decisions activate only their own numbered entries', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: decisionConn });
     const firstGate = deferred();
     const answers = [
         firstGate.promise,
-        Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'NO' } }] }) }),
+        Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) }),
     ];
     let call = 0;
     env.context.__fetchResponder = () => answers[call++];
 
     const first = env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'First update.');
     await new Promise(resolve => setImmediate(resolve));
-    const second = await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Second update.');
-    assert.equal(second, true);
+    assert.equal(await env.api.createOrUpdateLorebookEntry('Test', 'Alice', 'Second update.'), true);
+    assert.equal(env.world.entries[1].comment, 'Update Alice #2');
+    assert.equal(env.world.entries[1].disable, false);
+    assert.equal(env.world.entries[0].disable, true);
 
-    const entry = () => Object.values(env.world.entries).find(e => e.comment === 'Update for Alice');
-    // The second update appended while the first decision was still pending;
-    // its declined decision leaves the shared entry deactivated.
-    assert.equal(entry().content, 'First update.\nSecond update.');
-    assert.equal(entry().disable, true);
-
-    // The first decision confirms, but must not enable the shared entry that
-    // a later, declined sibling governs.
-    firstGate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'YES' } }] }) });
-    await first;
-    assert.equal(entry().disable, true);
+    firstGate.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'NO' } }] }) });
+    assert.equal(await first, true);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.world.entries[0].disable, true);
+    assert.equal(env.world.entries[1].disable, false);
 });
 
 test('separate mode: decisions activate their own numbered entry', async () => {
