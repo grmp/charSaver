@@ -218,12 +218,16 @@ Always visible at the top:
 
 - **Start delimiter**: Marks the beginning of a character introduction (default: `<!-- new character start`)
 - **End delimiter**: Marks the end of a character introduction (default: `new character end -->`)
+- **Lorebook order**: Sets `order` for newly created character entries (default: 99). Existing entries are not changed.
+- **In-chat depth**: Sets `depth` for newly created character entries (default: 4). Existing entries are not changed.
 
 **Character Updates** section:
 
 - **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off). Required and locked while the decision model is enabled; reviewed updates always use numbered entries
 - **Start delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
 - **End delimiter**: Marks the end of a character update (default: `update character end -->`)
+- **Lorebook order**: Sets `order` for newly created update entries (default: 100). Appending to an existing update entry preserves its current order.
+- **In-chat depth**: Sets `depth` for newly created update entries (default: 4). Appending to an existing update entry preserves its current depth. NPC Reconcile can migrate existing update entries to these values.
 
 **Decision Model** section:
 

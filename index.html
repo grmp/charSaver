@@ -74,6 +74,16 @@
                         <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
                         <small>Marks the end of a character introduction block.</small>
                     </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_order">Lorebook order</label>
+                        <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
+                        <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_depth">In-chat depth</label>
+                        <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
+                        <small>In-chat depth for newly created character entries (default: 4). Existing entries are not changed.</small>
+                    </div>
                 </div>
             </div>
 
@@ -99,6 +109,16 @@
                         <label for="char_saver_update_end_delimiter">End delimiter</label>
                         <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
                         <small>Marks the end of a character update block.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_order">Lorebook order</label>
+                        <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
+                        <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_depth">In-chat depth</label>
+                        <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
+                        <small>In-chat depth for newly created update entries (default: 4). Appending to an existing update entry preserves its depth.</small>
                     </div>
                 </div>
             </div>

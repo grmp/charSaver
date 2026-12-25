@@ -11,12 +11,16 @@ const defaultSettings = {
     // Character creation settings
     startDelimiter: '<!-- new character start',
     endDelimiter: 'new character end -->',
+    characterEntryOrder: 99,
+    characterEntryDepth: 4,
 
     // Character update settings
     updateStartDelimiter: '<!-- update character start',
     updateEndDelimiter: 'update character end -->',
     separateUpdateEntries: false,
     updateEntryCounters: [],
+    updateEntryOrder: 100,
+    updateEntryDepth: 4,
 
     // Lorebook settings
     lorebookScope: 'chat',
@@ -202,6 +206,11 @@ function saveSettings() {
     }
 }
 
+function entryNumberSetting(name, fallback) {
+    const value = settings[name];
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
 let entryIdentityCounter = 0;
 
 function createEntryIdentity() {
@@ -339,6 +348,16 @@ async function renderSettings() {
                         <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
                         <small>Marks the end of a character introduction block.</small>
                     </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_order">Lorebook order</label>
+                        <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
+                        <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_depth">In-chat depth</label>
+                        <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
+                        <small>In-chat depth for newly created character entries (default: 4). Existing entries are not changed.</small>
+                    </div>
                 </div>
             </div>
 
@@ -364,6 +383,16 @@ async function renderSettings() {
                         <label for="char_saver_update_end_delimiter">End delimiter</label>
                         <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
                         <small>Marks the end of a character update block.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_order">Lorebook order</label>
+                        <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
+                        <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_depth">In-chat depth</label>
+                        <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
+                        <small>In-chat depth for newly created update entries (default: 4). Appending to an existing update entry preserves its depth.</small>
                     </div>
                 </div>
             </div>
@@ -520,6 +549,22 @@ async function renderSettings() {
             saveSettings();
         });
     }
+
+    const bindEntryNumberSetting = (id, key, fallback) => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        input.value = entryNumberSetting(key, fallback);
+        input.addEventListener('input', () => {
+            const value = input.valueAsNumber;
+            if (!Number.isSafeInteger(value) || value < 0) return;
+            settings[key] = value;
+            saveSettings();
+        });
+    };
+    bindEntryNumberSetting('char_saver_character_entry_order', 'characterEntryOrder', 99);
+    bindEntryNumberSetting('char_saver_character_entry_depth', 'characterEntryDepth', 4);
+    bindEntryNumberSetting('char_saver_update_entry_order', 'updateEntryOrder', 100);
+    bindEntryNumberSetting('char_saver_update_entry_depth', 'updateEntryDepth', 4);
 
     if (startInput) {
         startInput.value = settings.startDelimiter;
@@ -2242,10 +2287,10 @@ async function createLorebookEntry(worldName, characterName, description, proces
             newEntry.keysecondary = [];
             newEntry.content = description;
             newEntry.comment = `Character: ${characterName}`;
-            newEntry.order = 99;
+            newEntry.order = entryNumberSetting('characterEntryOrder', 99);
             newEntry.constant = false;
             newEntry.selective = false;
-            newEntry.depth = 4;
+            newEntry.depth = entryNumberSetting('characterEntryDepth', 4);
             newEntry.probability = 100;
             newEntry.position = 0;
             newEntry.vectorized = true;
@@ -2408,11 +2453,11 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 newEntry.keysecondary = [];
                 newEntry.content = updateContent;
                 newEntry.comment = separateUpdates ? `Update ${characterName} #${number}` : `Update for ${characterName}`;
-                newEntry.order = 100;
+                newEntry.order = entryNumberSetting('updateEntryOrder', 100);
                 newEntry.constant = false;
                 newEntry.vectorized = true;
                 newEntry.selective = false;
-                newEntry.depth = 4;
+                newEntry.depth = entryNumberSetting('updateEntryDepth', 4);
                 newEntry.probability = 100;
                 newEntry.position = 0;
                 if (decisionMode) {
