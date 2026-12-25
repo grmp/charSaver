@@ -13,6 +13,9 @@ const defaultSettings = {
     endDelimiter: 'new character end -->',
     characterEntryOrder: 99,
     characterEntryDepth: 4,
+    characterEntryPosition: 0,
+    characterEntryRole: 0,
+    characterEntryOutletName: '',
 
     // Character update settings
     updateStartDelimiter: '<!-- update character start',
@@ -21,6 +24,9 @@ const defaultSettings = {
     updateEntryCounters: [],
     updateEntryOrder: 100,
     updateEntryDepth: 4,
+    updateEntryPosition: 0,
+    updateEntryRole: 0,
+    updateEntryOutletName: '',
 
     // Lorebook settings
     lorebookScope: 'chat',
@@ -206,9 +212,17 @@ function saveSettings() {
     }
 }
 
-function entryNumberSetting(name, fallback) {
+function entryNumberSetting(name, fallback, maximum = Infinity) {
     const value = settings[name];
-    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+    return Number.isSafeInteger(value) && value >= 0 && value <= maximum ? value : fallback;
+}
+
+function applyEntryPlacement(entry, kind) {
+    const position = entryNumberSetting(`${kind}EntryPosition`, 0, 7);
+    entry.position = position;
+    entry.role = position === 4 ? entryNumberSetting(`${kind}EntryRole`, 0, 2) : 0;
+    entry.outletName = position === 7 ? String(settings[`${kind}EntryOutletName`] ?? '').trim() : '';
+    if (position === 7 && !entry.outletName) throw new Error('An outlet name is required for the Outlet position');
 }
 
 let entryIdentityCounter = 0;
@@ -356,7 +370,35 @@ async function renderSettings() {
                     <div class="marginBot5">
                         <label for="char_saver_character_entry_depth">In-chat depth</label>
                         <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>In-chat depth for newly created character entries (default: 4). Existing entries are not changed.</small>
+                        <small>Depth for newly created character entries (default: 4), used by the At Depth position. Existing entries are not changed.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_position">Prompt position</label>
+                        <select id="char_saver_character_entry_position" class="text_pole">
+                            <option value="0">Before Character Definitions</option>
+                            <option value="1">After Character Definitions</option>
+                            <option value="5">Before Example Messages</option>
+                            <option value="6">After Example Messages</option>
+                            <option value="2">Before Author's Note</option>
+                            <option value="3">After Author's Note</option>
+                            <option value="4">At Depth</option>
+                            <option value="7">Outlet</option>
+                        </select>
+                        <small>Exact prompt destination for newly created character entries (default: Before Character Definitions).</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_role">At Depth role</label>
+                        <select id="char_saver_character_entry_role" class="text_pole">
+                            <option value="0">System</option>
+                            <option value="1">User</option>
+                            <option value="2">Assistant</option>
+                        </select>
+                        <small>Role used only for At Depth. Other positions store the default System role.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_character_entry_outlet">Outlet name</label>
+                        <input id="char_saver_character_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                        <small>Required for the Outlet position and ignored for other positions.</small>
                     </div>
                 </div>
             </div>
@@ -392,7 +434,35 @@ async function renderSettings() {
                     <div class="marginBot5">
                         <label for="char_saver_update_entry_depth">In-chat depth</label>
                         <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>In-chat depth for newly created update entries (default: 4). Appending to an existing update entry preserves its depth.</small>
+                        <small>Depth for newly created update entries (default: 4), used by At Depth. Appending preserves the existing depth.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_position">Prompt position</label>
+                        <select id="char_saver_update_entry_position" class="text_pole">
+                            <option value="0">Before Character Definitions</option>
+                            <option value="1">After Character Definitions</option>
+                            <option value="5">Before Example Messages</option>
+                            <option value="6">After Example Messages</option>
+                            <option value="2">Before Author's Note</option>
+                            <option value="3">After Author's Note</option>
+                            <option value="4">At Depth</option>
+                            <option value="7">Outlet</option>
+                        </select>
+                        <small>Exact prompt destination for newly created update entries (default: Before Character Definitions). Appending preserves the existing position.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_role">At Depth role</label>
+                        <select id="char_saver_update_entry_role" class="text_pole">
+                            <option value="0">System</option>
+                            <option value="1">User</option>
+                            <option value="2">Assistant</option>
+                        </select>
+                        <small>Role used only for At Depth. Other positions store the default System role.</small>
+                    </div>
+                    <div class="marginBot5">
+                        <label for="char_saver_update_entry_outlet">Outlet name</label>
+                        <input id="char_saver_update_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                        <small>Required for the Outlet position and ignored for other positions.</small>
                     </div>
                 </div>
             </div>
@@ -565,6 +635,33 @@ async function renderSettings() {
     bindEntryNumberSetting('char_saver_character_entry_depth', 'characterEntryDepth', 4);
     bindEntryNumberSetting('char_saver_update_entry_order', 'updateEntryOrder', 100);
     bindEntryNumberSetting('char_saver_update_entry_depth', 'updateEntryDepth', 4);
+
+    const bindEntryChoiceSetting = (id, key, fallback, maximum) => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        input.value = entryNumberSetting(key, fallback, maximum);
+        input.addEventListener('change', () => {
+            const value = Number(input.value);
+            if (!Number.isSafeInteger(value) || value < 0 || value > maximum) return;
+            settings[key] = value;
+            saveSettings();
+        });
+    };
+    const bindEntryOutletSetting = (id, key) => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        input.value = String(settings[key] ?? '');
+        input.addEventListener('input', () => {
+            settings[key] = input.value;
+            saveSettings();
+        });
+    };
+    bindEntryChoiceSetting('char_saver_character_entry_position', 'characterEntryPosition', 0, 7);
+    bindEntryChoiceSetting('char_saver_character_entry_role', 'characterEntryRole', 0, 2);
+    bindEntryChoiceSetting('char_saver_update_entry_position', 'updateEntryPosition', 0, 7);
+    bindEntryChoiceSetting('char_saver_update_entry_role', 'updateEntryRole', 0, 2);
+    bindEntryOutletSetting('char_saver_character_entry_outlet', 'characterEntryOutletName');
+    bindEntryOutletSetting('char_saver_update_entry_outlet', 'updateEntryOutletName');
 
     if (startInput) {
         startInput.value = settings.startDelimiter;
@@ -2292,7 +2389,7 @@ async function createLorebookEntry(worldName, characterName, description, proces
             newEntry.selective = false;
             newEntry.depth = entryNumberSetting('characterEntryDepth', 4);
             newEntry.probability = 100;
-            newEntry.position = 0;
+            applyEntryPlacement(newEntry, 'character');
             newEntry.vectorized = true;
 
             let allNpcEntry = Object.values(worldData.entries || {}).find(entry => entry.comment === 'All NPC');
@@ -2459,7 +2556,7 @@ async function createOrUpdateLorebookEntry(worldName, characterName, updateConte
                 newEntry.selective = false;
                 newEntry.depth = entryNumberSetting('updateEntryDepth', 4);
                 newEntry.probability = 100;
-                newEntry.position = 0;
+                applyEntryPlacement(newEntry, 'update');
                 if (decisionMode) {
                     newEntry.disable = true;
                     newEntry.characterSaverIdentity = createEntryIdentity();
