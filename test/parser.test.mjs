@@ -245,6 +245,99 @@ test('character and update entries activate on all name parts', async () => {
     assert.equal(context.chat[1].mes, '');
 });
 
+test('new character and update entries use their complete configured placement', async () => {
+    const { api, context, world } = setup({
+        characterEntryOrder: 12,
+        characterEntryDepth: 7,
+        characterEntryPosition: 7,
+        characterEntryOutletName: 'characters',
+        updateEntryOrder: 34,
+        updateEntryDepth: 9,
+        updateEntryPosition: 4,
+        updateEntryRole: 2,
+        separateUpdateEntries: true,
+    });
+    context.chat.push({ mes: wrap('<npc name="Alice">Description.</npc>') });
+    await api.processMessage(0);
+    context.chat.push({ mes: wrap('<npc_update name="Alice">Update.</npc_update>', true) });
+    await api.processUpdates(1);
+    const character = Object.values(world.entries).find(entry => entry.comment === 'Character: Alice');
+    const update = Object.values(world.entries).find(entry => entry.comment === 'Update Alice #1');
+    const allNpc = Object.values(world.entries).find(entry => entry.comment === 'All NPC');
+    assert.equal(character.order, 12);
+    assert.equal(character.depth, 7);
+    assert.equal(character.position, 7);
+    assert.equal(character.role, 0);
+    assert.equal(character.outletName, 'characters');
+    assert.equal(update.order, 34);
+    assert.equal(update.depth, 9);
+    assert.equal(update.position, 4);
+    assert.equal(update.role, 2);
+    assert.equal(update.outletName, '');
+    assert.equal(allNpc.order, 98);
+    assert.equal(allNpc.depth, 4);
+    assert.equal(allNpc.position, 0);
+});
+
+test('appending an update preserves the existing complete placement', async () => {
+    const previous = '<npc_update name="Alice" timestamp="2025-01-01T10:00">Previous.</npc_update>';
+    const { api, context, world } = setup({ updateEntryOrder: 120, updateEntryDepth: 9,
+        updateEntryPosition: 4, updateEntryRole: 2, updateEntryOutletName: 'new' }, { Test: { entries: {
+        0: { uid: 0, comment: 'Update for Alice', content: previous, order: 100, depth: 4,
+            position: 1, role: 1, outletName: 'keep', disable: false, key: ['Alice'] },
+    } } });
+    context.chat.push({ mes: wrap('<npc_update name="Alice" timestamp="2025-01-01T10:01">Next.</npc_update>', true) });
+    await api.processUpdates(0);
+    assert.equal(world.entries[0].order, 100);
+    assert.equal(world.entries[0].depth, 4);
+    assert.equal(world.entries[0].position, 1);
+    assert.equal(world.entries[0].role, 1);
+    assert.equal(world.entries[0].outletName, 'keep');
+    assert.match(world.entries[0].content, /Next\./);
+});
+
+test('entry placement controls render and save', async () => {
+    const env = setup({ characterEntryOrder: 12, characterEntryDepth: 7, characterEntryPosition: 7,
+        characterEntryOutletName: 'characters', updateEntryOrder: 34, updateEntryDepth: 9,
+        updateEntryPosition: 4, updateEntryRole: 2 });
+    await vm.runInContext('renderSettings()', env.context);
+    assert.equal(env.element('char_saver_character_entry_order').value, 12);
+    assert.equal(env.element('char_saver_character_entry_depth').value, 7);
+    assert.equal(env.element('char_saver_character_entry_position').value, 7);
+    assert.equal(env.element('char_saver_character_entry_outlet').value, 'characters');
+    assert.equal(env.element('char_saver_update_entry_order').value, 34);
+    assert.equal(env.element('char_saver_update_entry_depth').value, 9);
+    assert.equal(env.element('char_saver_update_entry_position').value, 4);
+    assert.equal(env.element('char_saver_update_entry_role').value, 2);
+    const input = env.element('char_saver_update_entry_order');
+    input.valueAsNumber = 56;
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryOrder, 56);
+    input.valueAsNumber = -1;
+    input.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryOrder, 56);
+    const position = env.element('char_saver_update_entry_position');
+    position.value = '1';
+    position.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryPosition, 1);
+    const role = env.element('char_saver_update_entry_role');
+    role.value = '1';
+    role.listeners.change();
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryRole, 1);
+    const outlet = env.element('char_saver_update_entry_outlet');
+    outlet.value = 'updates';
+    outlet.listeners.input();
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryOutletName, 'updates');
+});
+
+test('Outlet placement without a name fails without saving or consuming the update', async () => {
+    const { api, world, calls } = setup({ updateEntryPosition: 7, updateEntryOutletName: ' ' });
+    const result = await api.createOrUpdateLorebookEntry('Test', 'Alice', '<npc_update name="Alice">Update.</npc_update>');
+    assert.equal(result, false);
+    assert.equal(Object.keys(world.entries).length, 0);
+    assert.equal(calls.save, 0);
+});
+
 test('All NPC appends every opening-tag attribute and preserves existing entry settings', async () => {
     const { api, context, world, calls } = setup({}, { Test: { entries: {
         0: { uid: 0, comment: 'All NPC', content: 'name=Existing', constant: true, key: ['custom'] },

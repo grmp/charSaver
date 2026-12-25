@@ -218,12 +218,22 @@ Always visible at the top:
 
 - **Start delimiter**: Marks the beginning of a character introduction (default: `<!-- new character start`)
 - **End delimiter**: Marks the end of a character introduction (default: `new character end -->`)
+- **Lorebook order**: Sets `order` for newly created character entries (default: 99). Existing entries are not changed.
+- **In-chat depth**: Sets `depth` for newly created character entries (default: 4), used by **At Depth**. Existing entries are not changed.
+- **Prompt position**: Selects the exact destination: before/after Character Definitions, Example Messages or Author's Note, **At Depth**, or **Outlet** (default: Before Character Definitions).
+- **At Depth role**: Selects System, User or Assistant when **At Depth** is used. Other positions store the default System role.
+- **Outlet name**: Required for **Outlet** and ignored for other positions. An Outlet entry without a name is not saved.
 
 **Character Updates** section:
 
 - **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off). Required and locked while the decision model is enabled; reviewed updates always use numbered entries
 - **Start delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
 - **End delimiter**: Marks the end of a character update (default: `update character end -->`)
+- **Lorebook order**: Sets `order` for newly created update entries (default: 100). Appending to an existing update entry preserves its current order.
+- **In-chat depth**: Sets `depth` for newly created update entries (default: 4), used by **At Depth**. Appending preserves the existing depth.
+- **Prompt position**: Selects before/after Character Definitions, Example Messages or Author's Note, **At Depth**, or **Outlet** for new update entries. Appending preserves the existing position.
+- **At Depth role**: Selects System, User or Assistant for **At Depth**. Other positions store the default System role.
+- **Outlet name**: Required for **Outlet** and ignored for other positions. NPC Reconcile can migrate existing update entries to the complete placement.
 
 **Decision Model** section:
 
