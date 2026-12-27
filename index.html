@@ -15,6 +15,10 @@
 
             <div class="marginBot5">
                 <div class="char_saver_quick_buttons">
+                    <div id="char_saver_retry_open_blocks_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-rotate-right"></i>
+                        <span>Retry open blocks</span>
+                    </div>
                     <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-clock-rotate-left"></i>
                         <span>History</span>
@@ -24,7 +28,7 @@
                         <span>Decision log</span>
                     </div>
                 </div>
-                <small>History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. Both open in a new window.</small>
+                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the 4000-character cap caused the failure. History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. History and Decision log open in a new window.</small>
             </div>
 
             <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>

@@ -17,6 +17,7 @@ const template = templateMatch[1];
 // One entry per control or button that renderSettings() wires a listener to.
 const CONTROL_IDS = [
     'char_saver_paused_for_chat',
+    'char_saver_retry_open_blocks_button',
     'char_saver_recent_entries_button',
     'char_saver_decision_log_button',
     'char_saver_lorebook_scope',

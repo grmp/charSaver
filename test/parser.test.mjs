@@ -3826,3 +3826,239 @@ test('a source edit with a chat switch during saveWorldInfo still rolls back the
     assert.match(sourceChat[0].mes, /- Trait= Bold/);
     assert.equal(env.context.chat[0].mes, 'Other chat');
 });
+
+test('retry button saves a contract update after an overlong stem is shortened', async () => {
+    const longStem = `Complete stem ${'x'.repeat(5000)}`;
+    const env = setup({ decisionConnection: testDecisionConnection }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: longStem, key: ['Alice'] },
+    } } });
+    const original = wrap(contractXml('- Trait= Patient'), true);
+    env.context.chat.push({ mes: original });
+    await env.handlers.message(0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, original);
+
+    await vm.runInContext('renderSettings()', env.context);
+    env.world.entries[0].content = 'Short stem';
+    const button = env.element('char_saver_retry_open_blocks_button');
+    await button.listeners.click();
+
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.ok(saved);
+    assert.match(saved.content, /- Trait= Patient/);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('retryOpenBlocks processes open messages oldest first', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push(
+        { mes: wrap('<npc name="Alice">\n- Trait= Calm\n</npc>') },
+        { mes: wrap(contractXml('- Goals= Find her brother'), true) },
+    );
+    let creationSavedBeforeDecision = false;
+    const fetch = env.context.fetch;
+    env.context.fetch = async (...args) => {
+        creationSavedBeforeDecision ||= Object.values(env.world.entries)
+            .some(entry => entry.comment === 'Character: Alice');
+        return fetch(...args);
+    };
+
+    const result = await env.api.retryOpenBlocks();
+    assert.equal(result.attempted, 2);
+    assert.equal(result.remaining, 0);
+    assert.equal(result.cancelled, false);
+    assert.equal(creationSavedBeforeDecision, true);
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Character: Alice'));
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'));
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.chat[1].mes, '');
+});
+
+test('manual retry queues a rerun when a decision is already running', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.handlers.message(0);
+    await firstFetchStarted.promise;
+    const manualPromise = env.api.retryOpenBlocks();
+    finishFirstFetch.resolve();
+    const [manual] = await Promise.all([manualPromise, first]);
+    assert.equal(manual.attempted, 1);
+    assert.equal(manual.remaining, 0);
+    assert.equal(manual.cancelled, false);
+
+    assert.equal(fetches, 2);
+    const updates = Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].content, /- Trait= Calm/);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a second manual retry click queues another pass', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    const second = await env.api.retryOpenBlocks();
+    assert.equal(second.running, true);
+    assert.equal(second.queued, true);
+    assert.equal(second.cancelled, false);
+    finishFirstFetch.resolve();
+    const firstResult = await first;
+
+    assert.equal(fetches, 2);
+    assert.equal(firstResult.attempted, 2);
+    assert.equal(firstResult.remaining, 0);
+    assert.equal(firstResult.cancelled, false);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a manual retry in a new chat is independent of an active retry in the old chat', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const sourceChat = env.context.chat;
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const oldRetry = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: wrap(contractXml('- Trait= Bold', 'name="Bob" timestamp="2025-01-02T03:04"'), true) }];
+    await env.handlers.chat();
+
+    const newResult = await env.api.retryOpenBlocks();
+    assert.equal(newResult.remaining, 0);
+    assert.equal(newResult.cancelled, false);
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Update Bob #1'));
+    assert.equal(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'), false);
+    assert.equal(env.context.chat[0].mes, '');
+
+    finishFirstFetch.resolve();
+    const oldResult = await oldRetry;
+    assert.equal(oldResult.cancelled, true);
+    assert.equal(oldResult.remaining, 1);
+    assert.match(sourceChat[0].mes, /- Trait= Calm/);
+    assert.equal(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'), false);
+    assert.equal(fetches, 2);
+});
+
+test('manual retry after unpause starts fresh instead of attaching to a cancelled state', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.handlers.message(0);
+    await firstFetchStarted.promise;
+    env.api.setPausedForChat(true);
+    env.api.setPausedForChat(false);
+    const manualPromise = env.api.retryOpenBlocks();
+    finishFirstFetch.resolve();
+    const [manual] = await Promise.all([manualPromise, first]);
+
+    assert.equal(fetches, 2);
+    assert.equal(manual.remaining, 0);
+    assert.equal(manual.cancelled, false);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a manual retry click while paused is cancelled and works after unpause', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    env.api.setPausedForChat(true);
+    const second = await env.api.retryOpenBlocks();
+    assert.equal(second.cancelled, true);
+    assert.notEqual(second.queued, true);
+    assert.equal(second.remaining, 1);
+
+    finishFirstFetch.resolve();
+    const firstResult = await first;
+    assert.equal(firstResult.cancelled, true);
+    assert.equal(firstResult.remaining, 1);
+    assert.equal(fetches, 1);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+
+    env.api.setPausedForChat(false);
+    const retry = await env.api.retryOpenBlocks();
+    assert.equal(retry.remaining, 0);
+    assert.equal(retry.cancelled, false);
+    assert.equal(fetches, 2);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});

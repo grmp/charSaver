@@ -104,7 +104,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     named labels for `decisions` (NanoGPT format). Legacy relevance requests cap the stem at
     `MAX_STEM_PROMPT_CHARS` (4000, tail with truncation marker) before sending; the decision log
     keeps the full stem. Contract requests never make a novelty decision on a truncated stem:
-    overlong stems stay retryable without an HTTP request.
+    overlong stems stay retryable without an HTTP request. The 4000 value is the hardcoded
+    `MAX_STEM_PROMPT_CHARS` code constant, not a provider/UI setting; after shortening the stem,
+    **Retry open blocks** reprocesses the waiting block through the normal handler.
     `auto` detects the URL suffix `/decisions`/`/systemone`. The chat route would append
     `/chat/completions` → 404. Response: every `answers.<question>.noul` >=
     `decisionNoulThreshold` (default 0.5) confirms — the reported `noul` is the minimum
@@ -183,8 +185,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
 
 - Console logging with prefix `[CharacterSaver]`; `toastr` for user notices (only if defined).
 - Settings defaults in `defaultSettings` in `index.js`; persistence via `extension_settings.characterSaver`.
-- Settings UI: pause toggle, "History" and "Decision log" always visible at the top; everything
-  else in collapsible sections (nested `inline-drawer`s). When restructuring, no function may
-  disappear: `test/settings-ui.test.mjs` checks mirroring and all control IDs.
+- Settings UI: pause toggle, "Retry open blocks", "History" and "Decision log" always visible at
+  the top; everything else in collapsible sections (nested `inline-drawer`s). Manual retry must
+  use `handleMessageReceived()` and preserve all processing guards. When restructuring, no function
+  may disappear: `test/settings-ui.test.mjs` checks mirroring and all control IDs.
 - Entry defaults: character entries order 99 / vectorized on; update entries order 100 /
   vectorized on, depth 4, probability 100, position 0; "All NPC" constant, order 98, vectorized off.

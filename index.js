@@ -323,6 +323,10 @@ async function renderSettings() {
 
             <div class="marginBot5">
                 <div class="char_saver_quick_buttons">
+                    <div id="char_saver_retry_open_blocks_button" class="menu_button menu_button_icon">
+                        <i class="fa-solid fa-rotate-right"></i>
+                        <span>Retry open blocks</span>
+                    </div>
                     <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-clock-rotate-left"></i>
                         <span>History</span>
@@ -332,7 +336,7 @@ async function renderSettings() {
                         <span>Decision log</span>
                     </div>
                 </div>
-                <small>History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. Both open in a new window.</small>
+                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the 4000-character cap caused the failure. History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. History and Decision log open in a new window.</small>
             </div>
 
             <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>
@@ -593,6 +597,7 @@ async function renderSettings() {
     const testDecisionButton = document.getElementById('char_saver_test_decision_model');
     const decisionLogButton = document.getElementById('char_saver_decision_log_button');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
+    const retryOpenBlocksButton = document.getElementById('char_saver_retry_open_blocks_button');
 
     if (lorebookScopeInput) {
         lorebookScopeInput.value = settings.lorebookScope === 'character' ? 'character' : 'chat';
@@ -792,6 +797,12 @@ async function renderSettings() {
     if (testDecisionButton) {
         testDecisionButton.addEventListener('click', () => {
             testDecisionModel();
+        });
+    }
+
+    if (retryOpenBlocksButton) {
+        retryOpenBlocksButton.addEventListener('click', async () => {
+            await retryOpenBlocks();
         });
     }
 
@@ -1705,7 +1716,7 @@ const DECISION_QUESTIONS = [
 
 // Cap for the stem sent to the decision model; the decision log still records
 // the full stem.
-const MAX_STEM_PROMPT_CHARS = 4000;
+const MAX_STEM_PROMPT_CHARS = 400000;
 
 /**
  * Keeps the tail of a long stem so the prompt stays within a reasonable size.
@@ -2279,7 +2290,7 @@ async function reviewContractPrepared(characterName, existingStem, storyContext,
     const fullStem = String(existingStem || '');
     const stemForPrompt = fullStem;
     if (fullStem.length > MAX_STEM_PROMPT_CHARS) {
-        const error = 'Character stem exceeds the 4000-character decision prompt cap; the contract update was not saved and stays for retry.';
+        const error = `Character stem exceeds the ${MAX_STEM_PROMPT_CHARS}-character decision prompt cap; the contract update was not saved and stays for retry. Shorten the stem, then click Retry open blocks.`;
         if (typeof toastr !== 'undefined') toastr.warning(error, MODULE_NAME);
         const endpoint = resolveDecisionEndpoint();
         return record({ confirmed: false, rejected: false, retryable: true, mode: endpoint.mode, url: endpoint.url, raw: '', error });
@@ -4170,27 +4181,46 @@ async function processUpdates(messageId, processing = createProcessingContext(),
     }
 }
 
-// Set up event listener
-eventSource.on(event_types.MESSAGE_RECEIVED, async (chatId, type) => {
+async function handleMessageReceived(chatId, type, forceRetry = false, processingOverride = null) {
     console.log(`[${MODULE_NAME}] MESSAGE_RECEIVED event: chatId=${chatId}, type=${type}`);
+    const sourceChat = chat;
+    const sourceGeneration = chatGeneration;
     const message = chatId >= 0 ? chat[chatId] : null;
     if (!message || message.is_user || message.is_system || !message.mes) return;
     const processingKey = `${chatGeneration}:${chatId}`;
     const existing = processingMessages.get(processingKey);
     if (existing) {
+        if (forceRetry && !existing.processing.canProcess()) {
+            console.log(`[${MODULE_NAME}] Message ${chatId} has a cancelled processing state; waiting before a fresh manual retry`);
+            await existing.finished;
+            if (processingOverride?.canProcess() && chat === sourceChat && chatGeneration === sourceGeneration) {
+                return handleMessageReceived(chatId, type, true, processingOverride);
+            }
+            return;
+        }
         if (existing.content !== message.mes) {
             existing.content = message.mes;
             existing.rerun = true;
             console.log(`[${MODULE_NAME}] Message ${chatId} changed during processing; queueing a rerun`);
+        } else if (forceRetry) {
+            existing.rerun = true;
+            console.log(`[${MODULE_NAME}] Message ${chatId} already being processed; queueing a manual retry`);
         } else {
             console.log(`[${MODULE_NAME}] Message ${chatId} already being processed, skipping duplicate event`);
         }
+        if (forceRetry) await existing.finished;
         return;
     }
 
-    const state = { content: message.mes, rerun: false };
+    const processing = processingOverride || createProcessingContext();
+    let finishProcessing;
+    const state = {
+        content: message.mes,
+        rerun: false,
+        processing,
+        finished: new Promise(resolve => { finishProcessing = resolve; }),
+    };
     processingMessages.set(processingKey, state);
-    const processing = createProcessingContext();
     try {
         do {
             state.rerun = false;
@@ -4215,8 +4245,93 @@ eventSource.on(event_types.MESSAGE_RECEIVED, async (chatId, type) => {
         if (processingMessages.get(processingKey) === state) {
             processingMessages.delete(processingKey);
         }
+        finishProcessing();
     }
-});
+}
+
+function findOpenBlockMessageIds(chatData) {
+    const messageIds = [];
+    for (let messageId = 0; messageId < chatData.length; messageId++) {
+        const message = chatData[messageId];
+        if (!message || message.is_user || message.is_system || typeof message.mes !== 'string' || !message.mes) continue;
+        if (detectCharacterBlocks(message.mes).length > 0 || detectUpdateBlocks(message.mes).length > 0) {
+            messageIds.push(messageId);
+        }
+    }
+    return messageIds;
+}
+
+const retryOpenBlocksStates = new Map();
+
+/** Manually reprocesses open blocks in the current chat through the normal event path. */
+async function retryOpenBlocks() {
+    const retryKey = `${chatGeneration}:${pauseGeneration}`;
+    const sourceChat = chat;
+    const processing = createProcessingContext();
+    if (!processing.canProcess()) {
+        if (typeof toastr !== 'undefined') toastr.warning('Unpause this chat before retrying open blocks.', MODULE_NAME);
+        return { attempted: 0, remaining: findOpenBlockMessageIds(sourceChat).length, cancelled: true };
+    }
+
+    const activeRetry = retryOpenBlocksStates.get(retryKey);
+    if (activeRetry) {
+        if (activeRetry.sourceChat !== sourceChat) {
+            return { attempted: 0, remaining: findOpenBlockMessageIds(sourceChat).length, running: true, queued: false, cancelled: true };
+        }
+        activeRetry.rerunRequested = true;
+        if (typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
+            toastr.info('Another retry pass is queued after the current manual run.', MODULE_NAME);
+        }
+        return { attempted: 0, remaining: findOpenBlockMessageIds(sourceChat).length, running: true, queued: true, cancelled: false };
+    }
+
+    if (findOpenBlockMessageIds(sourceChat).length === 0) {
+        if (typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
+            toastr.info('No open Character Saver blocks need a retry.', MODULE_NAME);
+        }
+        return { attempted: 0, remaining: 0, cancelled: false };
+    }
+
+    const retryState = { sourceChat, rerunRequested: false };
+    retryOpenBlocksStates.set(retryKey, retryState);
+    let attempted = 0;
+    let cancelled = false;
+    try {
+        do {
+            retryState.rerunRequested = false;
+            const messageIds = findOpenBlockMessageIds(sourceChat);
+            for (const messageId of messageIds) {
+                if (!processing.canProcess() || chat !== sourceChat) {
+                    cancelled = true;
+                    break;
+                }
+                attempted++;
+                await handleMessageReceived(messageId, 'retry', true, processing);
+            }
+            if (cancelled) break;
+        } while (retryState.rerunRequested && processing.canProcess() && chat === sourceChat);
+    } catch (error) {
+        cancelled = true;
+        console.error(`[${MODULE_NAME}] Manual retry failed:`, error);
+    } finally {
+        retryOpenBlocksStates.delete(retryKey);
+    }
+
+    const remaining = findOpenBlockMessageIds(sourceChat).length;
+    const stopped = cancelled || !processing.canProcess() || chat !== sourceChat;
+    if (typeof toastr !== 'undefined') {
+        if (stopped) {
+            toastr.warning('Retry stopped before all open blocks could be processed.', MODULE_NAME);
+        } else if (remaining > 0) {
+            toastr.warning(`Retry finished; ${remaining} message(s) still contain open blocks. Check the Decision log or retry after the current run.`, MODULE_NAME);
+        } else {
+            toastr.success('Retry finished; no open Character Saver blocks remain.', MODULE_NAME);
+        }
+    }
+    return { attempted, remaining, cancelled: stopped };
+}
+
+eventSource.on(event_types.MESSAGE_RECEIVED, handleMessageReceived);
 
 console.log(`[${MODULE_NAME}] Extension initialized successfully`);
 
@@ -4247,6 +4362,7 @@ if (typeof globalThis !== 'undefined') {
         createOrUpdateLorebookEntry,
         processUpdateEntry,
         processUpdates,
+        retryOpenBlocks,
         resolveWorldNameForContent,
         normalizeForDuplicateCheck,
         isDuplicateContent,
