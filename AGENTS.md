@@ -20,36 +20,58 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   1. `detectCharacterBlocks` / `detectUpdateBlocks` – regex scan for configurable delimiters.
   2. `parseCharacterBlock` / `parseUpdateBlock` – extract name + content (XML tag attributes
      take precedence over legacy text formats like `Name: X` or `**X**`).
-  3. `createLorebookEntry` / `createOrUpdateLorebookEntry` – write the lorebook entry
-     (append to `Update for [Name]` or numbered entries `Update [Name] #N`).
-  4. remove successfully processed blocks from the latest `message.mes` via
+  3. `prepareContractUpdate` – for tag-starting structured `- Attribute=` updates, enforce the
+     NPC intro/evolve schema, remove invalid fields and build canonical accepted-fact content.
+     Legacy prose and non-tag formats bypass this contract path unchanged.
+  4. `createLorebookEntry` / `createOrUpdateLorebookEntry` – write the lorebook entry. Legacy
+     updates use the configured append/numbered mode; semantically reviewed contract updates
+     always use separate numbered entries `Update [Name] #N`.
+  5. remove successfully processed blocks from the latest `message.mes` via
      `applyMessageCleanups()`, then `saveChatConditional()`; stale snapshots must not
      overwrite edits or regenerations made while asynchronous work was pending. Text-identical
-     block groups with mixed outcomes or changed occurrence counts remain for retry.
+     block groups with mixed outcomes or changed occurrence counts remain for retry. Creation
+     and dependent same-reply update cleanups are linked into dependency components with
+     `atomicGroup` and simulated as transactions, so an edited/ambiguous member keeps its whole
+     component without blocking unrelated creations. Applied components alone mark source parts
+     as `cleaned`; text absence alone never marks them.
 - **Concurrency:** all writes to a lorebook are serialized per lorebook name via
   `queueWorldWrite()` (fresh data via `structuredClone(await loadWorldInfo(...))`).
-  The decision request runs outside this lock (`createOrUpdateLorebookEntry`: phase 1 writes
-  the possibly deactivated entry in the queue, phase 2 asks the model, activation goes through
-  `activateUpdateEntry` back into the queue with fresh data). Decision-reviewed updates always
-  use separate numbered entries, even when the saved preference is append mode. Activation uses
-  the saved UID plus comment/content checks, never the current mode setting or a shared append
-  entry, so one update's decision cannot activate or deactivate a sibling.
+  Decision requests run outside this lock. In the legacy decision path
+  (`createOrUpdateLegacyLorebookEntry`), phase 1 writes the possibly deactivated entry, phase 2
+  asks the model, and activation re-enters the queue through `activateUpdateEntry` with fresh
+  data. In the contract path (`saveContractUpdate`), semantic review and filtering finish before
+  the first write; the commit freshly revalidates the complete stem and canonical duplicates,
+  retrying the review if the stem changed. Decision-reviewed updates always use separate
+  numbered entries, even when the saved preference is append mode. Legacy activation uses the
+  saved UID plus comment/content checks, never the current mode setting or a shared append entry,
+  so one update's decision cannot activate or deactivate a sibling. Creation and contract writes
+  also carry source guards across the actual `saveWorldInfo` await: after a relevant source
+  edit/regeneration, `rollbackWorldWrite()` freshly reloads the lorebook and rolls back only when
+  the fresh data exactly matches the extension's own completed write. Concurrent/manual lorebook
+  edits prevent rollback instead of being overwritten. Rolled-back contract writes do not advance
+  update counters or Recent Entries; edited source blocks remain for a fresh rerun. Content and
+  creation source guards read the captured source chat: a chat switch alone lets an in-flight save
+  finish without rollback or message cleanup, while a simultaneous source edit still rolls back.
 - **Pause / chat-switch safety:** `createProcessingContext()` wraps `pauseGeneration` and
   `chatGeneration`. Pausing or switching chats invalidates pending operations; saves already
   running may finish, but no new blocks are removed. Unpausing does not revive aborted work.
   Duplicate-event guards are qualified by chat generation so an old chat cannot clear a new
   chat's guard for the same numeric message ID. Guard states compare message content and queue
   a rerun when a regeneration changes the message during processing. Reruns retain the original
-  processing context, so pause/unpause cannot revive cancelled work.
+  processing context, so pause/unpause cannot revive cancelled work. Contract operations
+  additionally compare `message.mes` with the plan's `expectedContent` before review commits and
+  cleanups; stale reviews abort and the rerun builds a fresh plan. This content guard does not
+  change the legacy decision/activation path.
 
 ## Principles
 
 - **Delimiters determine semantics:** the outer delimiters decide whether a block is a
   character creation or an update – regardless of the NPC tag used inside.
-- **Robust parsing, conservative cleanup:** XML content (incl. tags, attributes, internal
-  formatting) is stored 1:1. Multiple sibling `<npc_update>` elements in one block are
-  stored individually per character; ambiguous/malformed groups remain in the chat together
-  with unsaved elements (retryable).
+- **Robust parsing, conservative cleanup:** legacy XML content (incl. tags, attributes,
+  internal formatting) is stored 1:1. Structured contract updates are the exception: only
+  accepted fields survive, and partially filtered blocks are rebuilt canonically. Multiple
+  sibling `<npc_update>` elements in one block are stored individually per character;
+  ambiguous/malformed groups remain in the chat together with unsaved elements (retryable).
 - **Handle errors conservatively:** failed saves change neither lorebook nor message;
   only successfully processed blocks are removed. Retryable decision/activation errors keep
   the affected block for retry; a clear decision-model NO is final. "All NPC" is maintained
@@ -63,24 +85,40 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   identity matches the entry's `characterSaverIdentity`; clear NO, manual History actions,
   stale UID markers and unknown legacy deactivation states remain final. Active duplicates win,
   then an identity-valid standalone numbered retry, regardless of object iteration order.
+- **Contract fact identity:** exact duplicate attributes/relationship properties are removed
+  before review; relationship property names compare case-insensitively, and conflicting values
+  for the same identity remain retryable. XML comments are validated before removal; malformed
+  markup is never finally cleaned. Duplicate lorebook checks use the canonical accepted content,
+  so raw variants differing only by rejected fields cannot bypass them. Active duplicates win,
+  then an identity-valid standalone numbered retry.
 - **Decision model — own connection, no ST dependency:** `settings.decisionConnection`
   (`baseUrl`, `model`, `apiKey` stored in the extension settings; key sent as `Authorization: Bearer`).
   No SillyTavern connection profiles, no secret store (`findSecret` needs `allowKeysExposure`),
-  no `ConnectionManagerRequestService`. Two modes (`settings.decisionApiMode`, default `auto`):
+  no `ConnectionManagerRequestService`. Two legacy relevance modes (`settings.decisionApiMode`, default `auto`):
   - `chat`: POST `{baseUrl}/chat/completions` with OpenAI messages; only an explicit YES activates.
   - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One, NanoGPT)
     with `{model, questions:{on_character, adds_new_information}, state}` — two atomic
     `noul` questions (one judgment per question, `instructions` reference the state fields via
     backticks) with `criteria:{true, false}` in **both** modes; `state` is an object for
     `systemone` (`character`/`existing_stem`/`proposed_update`), a string with identically
-    named labels for `decisions` (NanoGPT format). The stem is capped at `MAX_STEM_PROMPT_CHARS`
-    (4000, tail with truncation marker) before sending; the decision log keeps the full stem.
+    named labels for `decisions` (NanoGPT format). Legacy relevance requests cap the stem at
+    `MAX_STEM_PROMPT_CHARS` (4000, tail with truncation marker) before sending; the decision log
+    keeps the full stem. Contract requests never make a novelty decision on a truncated stem:
+    overlong stems stay retryable without an HTTP request.
     `auto` detects the URL suffix `/decisions`/`/systemone`. The chat route would append
     `/chat/completions` → 404. Response: every `answers.<question>.noul` >=
     `decisionNoulThreshold` (default 0.5) confirms — the reported `noul` is the minimum
     (binding question), `nouls` the individual values.
+  - Structured NPC contract updates always require this connection, independently of
+    `useDecisionModel`. Chat mode returns strict JSON `{"accepted":["candidate_0"]}`;
+    Decisions/System One uses one dynamic `noul` question per fact with `criteria` in both modes.
+    Unknown IDs, missing answers, invalid probabilities and malformed JSON are retryable, never
+    approval. Only accepted facts are committed, as active separate numbered entries after
+    review; rejected fields are never written even to deactivated entries. Same-reply updates
+    for a new NPC are reviewed against the proposed creation and merged instead of receiving an
+    update UID/counter. Legacy clear-NO/retry-marker behavior below is unchanged.
   - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).
-  Reviewed updates are saved as separate numbered entries with `disable: true` and only
+  Legacy reviewed updates are saved as separate numbered entries with `disable: true` and only
   activated on confirmation (the `disable` field is the kill switch in `world-info.js`); the stem
   is captured before the update is written. Only activated entries (no `disable` flag) go into
   the character-specific stem sent to the decision model (`findCharacterStem`); this is not the
@@ -99,9 +137,10 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   `deleteWorldInfoEntry`) there. Both actions clear the entry's retry marker so pending
   responses cannot override the manual decision.
 - **Decision log:** every decision request is recorded in `settings.decisionLog` (max. 50,
-  newest first): timestamp, kind (`update`/`test`), character, sent stem + update,
-  mode/endpoint, raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button
-  (with clear button); `recordDecisionLog` in `askDecisionModelDetailed`/`testDecisionModel`.
+  newest first): timestamp, kind (`update`/`test`/`contract`/`contract-merge`), character, sent
+  stem + update (plus story and accepted filtered content for contract reviews), mode/endpoint,
+  raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button (with clear
+  button); `recordDecisionLog` in the legacy and contract review helpers/`testDecisionModel`.
 - **Configuration per chat or per character card:** lorebook selection via
   `chat_metadata.characterSaverWorld` (scope `chat`) or
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<file>`

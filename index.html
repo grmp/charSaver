@@ -129,6 +129,9 @@
                         <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Required while the decision model is enabled; reviewed updates always use separate numbered entries.</small>
                     </div>
                     <div class="marginBot5">
+                        <small><b>NPC contract:</b> Structured &lt;npc_update&gt; blocks with - Attribute= lines are filtered against NPC_intro_switch and NPC_evolve_switch before any save and always use separate numbered entries. The decision connection is required for semantic checks; errors keep the block for retry. Updates for an NPC introduced in the same reply are merged into its creation. Legacy formats keep the behavior above.</small>
+                    </div>
+                    <div class="marginBot5">
                         <label for="char_saver_update_start_delimiter">Start delimiter</label>
                         <input id="char_saver_update_start_delimiter" class="text_pole" type="text" placeholder="<!-- update character start" spellcheck="false">
                         <small>Marks the beginning of a block in which the AI updates an existing character.</small>
