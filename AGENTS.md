@@ -102,9 +102,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     backticks) with `criteria:{true, false}` in **both** modes; `state` is an object for
     `systemone` (`character`/`existing_stem`/`proposed_update`), a string with identically
     named labels for `decisions` (NanoGPT format). Legacy relevance requests cap the stem at
-    `MAX_STEM_PROMPT_CHARS` (4000, tail with truncation marker) before sending; the decision log
+    `MAX_STEM_PROMPT_CHARS` (400000, tail with truncation marker) before sending; the decision log
     keeps the full stem. Contract requests never make a novelty decision on a truncated stem:
-    overlong stems stay retryable without an HTTP request. The 4000 value is the hardcoded
+    overlong stems stay retryable without an HTTP request. The 400000 value is the hardcoded
     `MAX_STEM_PROMPT_CHARS` code constant, not a provider/UI setting; after shortening the stem,
     **Retry open blocks** reprocesses the waiting block through the normal handler.
     `auto` detects the URL suffix `/decisions`/`/systemone`. The chat route would append
@@ -140,7 +140,7 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   responses cannot override the manual decision.
 - **Decision log:** every decision request is recorded in `settings.decisionLog` (max. 50,
   newest first): timestamp, kind (`update`/`test`/`contract`/`contract-merge`), character, sent
-  stem + update (plus story and accepted filtered content for contract reviews), mode/endpoint,
+  stem + update (plus accepted filtered content for contract reviews), mode/endpoint,
   raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button (with clear
   button); `recordDecisionLog` in the legacy and contract review helpers/`testDecisionModel`.
 - **Configuration per chat or per character card:** lorebook selection via

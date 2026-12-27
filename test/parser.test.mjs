@@ -2361,14 +2361,14 @@ test('confirmation requires every noul question to reach the threshold (AND); re
 
 test('long stems are capped in the sent prompt but logged in full', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
-    const longStem = 'x'.repeat(10000);
+    const longStem = 'discarded prefix' + 'x'.repeat(400_000);
     const confirmed = await env.api.askDecisionModel('Alice', longStem, 'Learns to fly.');
     assert.equal(confirmed, true);
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.match(body.state.existing_stem, /earlier entries truncated/);
-    assert.ok(body.state.existing_stem.length < 10000);
+    assert.equal(body.state.existing_stem, '\n[... earlier entries truncated ...]\n' + 'x'.repeat(400_000));
     const log = env.context.extension_settings.characterSaver.decisionLog;
-    assert.equal(log[0].stem.length, 10000);
+    assert.equal(log[0].stem, longStem);
 
     // short stems pass through unchanged
     const env2 = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
@@ -2991,7 +2991,7 @@ test('a valid contract update without a decision connection stays retryable and 
     assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].retryable, true);
 });
 
-test('chat contract review saves only accepted facts and sends the full stem and story', async () => {
+test('chat contract review saves only accepted facts and sends the full stem without the story', async () => {
     const env = setup({ decisionConnection: testDecisionConnection }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: 'Existing calm stem.', key: ['Alice'] },
     } } });
@@ -3012,12 +3012,13 @@ test('chat contract review saves only accepted facts and sends the full stem and
     assert.equal(env.context.chat[0].mes, 'Alice repeatedly practices patience.');
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.match(body.messages[0].content, /Intimacy never contains sexual acts/);
-    assert.match(body.messages[0].content, /current in-story date and time/);
+    assert.doesNotMatch(body.messages[0].content, /current in-story date and time/);
     assert.match(body.messages[1].content, /Envelope timestamp: 2025-01-02T03:04/);
     assert.match(body.messages[1].content, /Existing calm stem\./);
-    assert.match(body.messages[1].content, /Alice repeatedly practices patience\./);
+    assert.doesNotMatch(JSON.stringify(body), /Alice repeatedly practices patience\./);
     const log = env.context.extension_settings.characterSaver.decisionLog[0];
     assert.equal(log.kind, 'contract');
+    assert.equal('story' in log, false);
     assert.equal(log.confirmed, true);
     assert.doesNotMatch(log.acceptedUpdate, /Intimacy/);
     assert.doesNotMatch(env.context.extension_settings.characterSaver.recentEntries[0].preview, /Intimacy/);
@@ -3051,8 +3052,8 @@ test('a clear semantic contract rejection removes the block without creating an 
     assert.equal(log.retryable, false);
 });
 
-test('systemone contract review filters per noul and sends the complete short stem', async () => {
-    const stem = 'Complete short stem';
+test('systemone contract review filters per noul and sends the complete stem at the limit', async () => {
+    const stem = 'x'.repeat(400_000);
     const env = setup({
         decisionNoulThreshold: 0.7,
         decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' },
@@ -3071,13 +3072,14 @@ test('systemone contract review filters per noul and sends the complete short st
     assert.deepEqual(Object.keys(body.questions).sort(), ['candidate_0', 'candidate_1', 'candidate_2']);
     assert.equal(body.state.existing_stem, stem);
     assert.equal(body.state.timestamp, '2025-01-02T03:04');
-    assert.match(body.state.story, /The story establishes lasting facts\./);
+    assert.equal('story' in body.state, false);
+    assert.doesNotMatch(JSON.stringify(body), /The story establishes lasting facts\./);
     assert.ok(body.questions.candidate_0.criteria.true);
     assert.ok(body.questions.candidate_0.criteria.false);
 });
 
 test('an overlong contract stem stays retryable without a request or silent truncation', async () => {
-    const longStem = `Complete stem ${'x'.repeat(5000)}`;
+    const longStem = 'x'.repeat(400_001);
     const env = setup({
         decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' },
     }, { Test: { entries: {
@@ -3092,7 +3094,7 @@ test('an overlong contract stem stays retryable without a request or silent trun
     assert.equal(env.context.chat[0].mes, original);
     const log = env.context.extension_settings.characterSaver.decisionLog[0];
     assert.equal(log.retryable, true);
-    assert.match(log.error, /4000-character/);
+    assert.match(log.error, /400000-character/);
     assert.equal(log.stem, longStem);
 });
 
@@ -3472,7 +3474,7 @@ test('an unrelated edited creation does not block an independent merge cleanup',
 });
 
 test('a fixed-point truncation marker stem still fails the length cap', async () => {
-    const stem = `\n[... earlier entries truncated ...]\n${'x'.repeat(4000)}`;
+    const stem = `\n[... earlier entries truncated ...]\n${'x'.repeat(400_000)}`;
     const env = setup({ decisionConnection: testDecisionConnection });
     assert.equal(env.api.truncateStemForPrompt(stem), stem);
     env.world.entries[0] = { uid: 0, comment: 'Character: Alice', content: stem, key: ['Alice'] };
@@ -3828,7 +3830,7 @@ test('a source edit with a chat switch during saveWorldInfo still rolls back the
 });
 
 test('retry button saves a contract update after an overlong stem is shortened', async () => {
-    const longStem = `Complete stem ${'x'.repeat(5000)}`;
+    const longStem = 'x'.repeat(400_001);
     const env = setup({ decisionConnection: testDecisionConnection }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: longStem, key: ['Alice'] },
     } } });
