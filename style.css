@@ -1,4 +1,4 @@
-/* Layout-only styles for the Character Saver settings panel.
+/* Layout-only styles for the Character Saver settings panel and UI helpers.
    Loaded via manifest.json ("css"/"dark_css"); degrades gracefully to
    SillyTavern's own styles if the file is not picked up. */
 
@@ -14,10 +14,248 @@
     flex-wrap: wrap;
 }
 
-/* Inline warning about delimiter settings that cannot work
-   (empty or overlapping delimiters). */
+/* Inline warning about configuration problems (delimiters, missing outlet,
+   declined auto-lorebook creation). */
 .character_saver_settings .char_saver_warning {
     color: var(--warning, #e6a23c);
     margin: 5px 0;
     white-space: pre-line;
+}
+
+/* Subtle status/info line inside settings sections. */
+.character_saver_settings .char_saver_hint {
+    color: var(--SmartThemeBodyColor, #dcddde);
+    opacity: 0.8;
+    font-size: 0.85em;
+    margin: 4px 0;
+}
+
+/* Compact inline status pill shown in drawer headers. */
+.character_saver_settings .char_saver_status_badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border-radius: 10px;
+    font-size: 0.75em;
+    font-weight: 600;
+    vertical-align: middle;
+    background: rgba(128, 128, 128, 0.25);
+    color: var(--SmartThemeBodyColor, #dcddde);
+}
+
+.character_saver_settings .char_saver_status_badge.is-ok {
+    background: rgba(66, 185, 131, 0.2);
+    color: #7ee2a8;
+}
+
+.character_saver_settings .char_saver_status_badge.is-warning {
+    background: rgba(230, 162, 60, 0.25);
+    color: var(--warning, #f0b860);
+}
+
+.character_saver_settings .char_saver_status_badge.is-muted {
+    background: rgba(140, 140, 150, 0.22);
+    color: var(--SmartThemeBodyColor, #b8bac0);
+}
+
+/* Input paired with a compact action button (Create lorebook, show/hide key). */
+.character_saver_settings .char_saver_input_row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+}
+
+.character_saver_settings .char_saver_input_row .text_pole {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+}
+
+.character_saver_settings .char_saver_input_row .menu_button {
+    flex: 0 0 auto;
+    width: auto;
+    margin: 0;
+}
+
+.character_saver_settings .char_saver_inline_actions {
+    margin-top: 4px;
+}
+
+.character_saver_settings .char_saver_drawer_title {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+/* Collapsible chip replacing raw open delimiter blocks in the chat view only. */
+.char_saver_inline_block {
+    display: block;
+    margin: 6px 0;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(230, 162, 60, 0.45);
+    background: rgba(40, 42, 50, 0.55);
+    font-size: 0.85em;
+}
+
+.char_saver_inline_block summary {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    list-style: none;
+}
+
+.char_saver_inline_block pre {
+    margin: 6px 0 2px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.25);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 200px;
+    overflow: auto;
+    font-size: 0.9em;
+}
+
+.char_saver_inline_retry {
+    margin-left: auto;
+    padding: 1px 8px;
+    font-size: 0.85em;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    cursor: pointer;
+}
+
+/* Shared styles for the in-app History & Decision Log fallback popups. */
+.char-saver-recent-popup,
+.char-saver-decision-log-popup {
+    text-align: left;
+}
+
+.char-saver-toolbar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin: 8px 0 12px;
+}
+
+.char-saver-toolbar input,
+.char-saver-toolbar select {
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid rgba(150, 150, 160, 0.4);
+    background: rgba(30, 31, 36, 0.9);
+    color: #dcddde;
+    font-size: 12px;
+}
+
+.char-saver-entry {
+    background: rgba(43, 45, 51, 0.9);
+    border: 1px solid rgba(90, 95, 110, 0.5);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+}
+
+.char-saver-entry.is-newest {
+    border-color: rgba(126, 226, 168, 0.5);
+}
+
+.char-saver-entry .meta {
+    color: #a8acb8;
+    font-size: 12px;
+    margin-top: 4px;
+}
+
+.char-saver-entry pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: rgba(25, 26, 30, 0.9);
+    padding: 8px;
+    border-radius: 4px;
+    max-height: 220px;
+    overflow: auto;
+    font-size: 12px;
+    margin: 4px 0 0;
+}
+
+.char-saver-entry details {
+    margin-top: 6px;
+    font-size: 12px;
+    color: #a8acb8;
+}
+
+.char-saver-badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: bold;
+    margin-right: 4px;
+}
+
+.char-saver-badge.character,
+.char-saver-badge.yes {
+    background: #2d4a2d;
+    color: #9fe8a9;
+}
+
+.char-saver-badge.update {
+    background: #2d3a4a;
+    color: #9ec8f0;
+}
+
+.char-saver-badge.no,
+.char-saver-badge.deactivated {
+    background: #4a2d2d;
+    color: #f09e9e;
+}
+
+.char-saver-badge.retry {
+    background: #4a3d20;
+    color: #f0cf80;
+}
+
+.char-saver-badge.manual {
+    background: #3d3f4a;
+    color: #cfd2dc;
+}
+
+.char-saver-actions {
+    margin-top: 6px;
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.char-saver-actions button,
+.char-saver-toolbar button {
+    background: #4e5058;
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.char-saver-actions button.danger {
+    background: #7a3030;
+}
+
+.char-saver-lorebook-picker label {
+    display: block;
+    font-weight: 600;
+    margin: 8px 0 4px;
+}
+
+.char-saver-lorebook-picker .text_pole {
+    width: 100%;
+    box-sizing: border-box;
 }

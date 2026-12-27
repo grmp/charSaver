@@ -1,7 +1,10 @@
 <div class="character_saver_settings">
     <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>Character Saver</b>
+            <span class="char_saver_drawer_title">
+                <b>Character Saver</b>
+                <span id="char_saver_header_status" class="char_saver_status_badge" hidden></span>
+            </span>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -14,10 +17,18 @@
             </div>
 
             <div class="marginBot5">
+                <label class="checkbox_label" for="char_saver_collapse_blocks_in_chat">
+                    <input id="char_saver_collapse_blocks_in_chat" type="checkbox">
+                    <span>Hide open delimiter blocks behind a chip in chat</span>
+                </label>
+                <small>Keeps your story clean while an update is waiting or failed. The underlying message text is never changed — click the chip to inspect or retry.</small>
+            </div>
+
+            <div class="marginBot5">
                 <div class="char_saver_quick_buttons">
                     <div id="char_saver_retry_open_blocks_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-rotate-right"></i>
-                        <span>Retry open blocks</span>
+                        <span>Retry open blocks<span id="char_saver_retry_count"></span></span>
                     </div>
                     <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-clock-rotate-left"></i>
@@ -28,10 +39,11 @@
                         <span>Decision log</span>
                     </div>
                 </div>
-                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the 4000-character cap caused the failure. History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. History and Decision log open in a new window.</small>
+                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the <span id="char_saver_stem_cap_label">400000</span>-character cap caused the failure. History shows the last saved characters and updates (filter, inspect, activate/deactivate, or delete them there). The decision log shows every decision-model request with its answer.</small>
             </div>
 
             <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>
+            <div id="char_saver_placement_warning" class="char_saver_warning" hidden></div>
 
             <hr class="sysHR">
 
@@ -52,12 +64,28 @@
                     <div class="marginBot5">
                         <label for="char_saver_lorebook_select">Selected lorebook</label>
                         <select id="char_saver_lorebook_select" class="text_pole"></select>
-                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating a new lorebook when a character appears.</small>
+                        <div id="char_saver_lorebook_status" class="char_saver_hint"></div>
+                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating or picking a lorebook when a character appears.</small>
+                    </div>
+                    <div id="char_saver_lorebook_declined_notice" class="char_saver_warning" hidden>
+                        <span>Automatic lorebook creation was skipped for this chat. New blocks stay in the messages until you pick a lorebook or ask again.</span>
+                        <div class="char_saver_inline_actions">
+                            <div id="char_saver_reset_lorebook_decline_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-rotate-left"></i>
+                                <span>Ask again for this chat</span>
+                            </div>
+                        </div>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_new_lorebook_name">Create new lorebook</label>
-                        <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
-                        <small>Type a name and press Enter. The new lorebook is created and selected. Names must not contain ":".</small>
+                        <div class="char_saver_input_row">
+                            <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
+                            <div id="char_saver_create_lorebook_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-plus"></i>
+                                <span>Create</span>
+                            </div>
+                        </div>
+                        <small>Type a name and click Create (or press Enter). The new lorebook is created and selected. Names must not contain ":".</small>
                     </div>
                 </div>
             </div>
@@ -78,43 +106,51 @@
                         <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
                         <small>Marks the end of a character introduction block.</small>
                     </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_order">Lorebook order</label>
-                        <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
-                        <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_depth">In-chat depth</label>
-                        <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>Depth for newly created character entries (default: 4), used by the At Depth position. Existing entries are not changed.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_position">Prompt position</label>
-                        <select id="char_saver_character_entry_position" class="text_pole">
-                            <option value="0">Before Character Definitions</option>
-                            <option value="1">After Character Definitions</option>
-                            <option value="5">Before Example Messages</option>
-                            <option value="6">After Example Messages</option>
-                            <option value="2">Before Author's Note</option>
-                            <option value="3">After Author's Note</option>
-                            <option value="4">At Depth</option>
-                            <option value="7">Outlet</option>
-                        </select>
-                        <small>Exact prompt destination for newly created character entries (default: Before Character Definitions).</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_role">At Depth role</label>
-                        <select id="char_saver_character_entry_role" class="text_pole">
-                            <option value="0">System</option>
-                            <option value="1">User</option>
-                            <option value="2">Assistant</option>
-                        </select>
-                        <small>Role used only for At Depth. Other positions store the default System role.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_outlet">Outlet name</label>
-                        <input id="char_saver_character_entry_outlet" class="text_pole" type="text" spellcheck="false">
-                        <small>Required for the Outlet position and ignored for other positions.</small>
+                    <div class="inline-drawer">
+                        <div class="inline-drawer-toggle inline-drawer-header">
+                            <b>Advanced placement</b>
+                            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                        </div>
+                        <div class="inline-drawer-content">
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_order">Lorebook order</label>
+                                <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
+                                <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_depth">In-chat depth</label>
+                                <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
+                                <small>Depth for newly created character entries (default: 4), used by the At Depth position. Existing entries are not changed.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_position">Prompt position</label>
+                                <select id="char_saver_character_entry_position" class="text_pole">
+                                    <option value="0">Before Character Definitions</option>
+                                    <option value="1">After Character Definitions</option>
+                                    <option value="5">Before Example Messages</option>
+                                    <option value="6">After Example Messages</option>
+                                    <option value="2">Before Author's Note</option>
+                                    <option value="3">After Author's Note</option>
+                                    <option value="4">At Depth</option>
+                                    <option value="7">Outlet</option>
+                                </select>
+                                <small>Where new character entries are injected into the prompt (default: Before Character Definitions).</small>
+                            </div>
+                            <div id="char_saver_character_role_row" class="marginBot5">
+                                <label for="char_saver_character_entry_role">At Depth role</label>
+                                <select id="char_saver_character_entry_role" class="text_pole">
+                                    <option value="0">System</option>
+                                    <option value="1">User</option>
+                                    <option value="2">Assistant</option>
+                                </select>
+                                <small>Message role used when Position is At Depth.</small>
+                            </div>
+                            <div id="char_saver_character_outlet_row" class="marginBot5">
+                                <label for="char_saver_character_entry_outlet">Outlet name</label>
+                                <input id="char_saver_character_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                                <small>Required when Position is Outlet.</small>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -130,10 +166,10 @@
                             <input id="char_saver_separate_update_entries" type="checkbox">
                             <span>Save each update as a separate entry</span>
                         </label>
-                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Required while the decision model is enabled; reviewed updates always use separate numbered entries.</small>
+                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Always on while the decision model is enabled.</small>
                     </div>
                     <div class="marginBot5">
-                        <small><b>NPC contract:</b> Structured &lt;npc_update&gt; blocks with - Attribute= lines are filtered against NPC_intro_switch and NPC_evolve_switch before any save and always use separate numbered entries. The decision connection is required for semantic checks; errors keep the block for retry. Updates for an NPC introduced in the same reply are merged into its creation. Legacy formats keep the behavior above.</small>
+                        <small><b>Structured NPC updates:</b> &lt;npc_update&gt; blocks with <code>- Attribute=</code> lines are checked against the NPC schema and reviewed by the decision model before saving, always as separate numbered entries. Updates for an NPC introduced in the same reply are merged into its creation. Free-text updates keep the behavior above.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_update_start_delimiter">Start delimiter</label>
@@ -145,50 +181,61 @@
                         <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
                         <small>Marks the end of a character update block.</small>
                     </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_order">Lorebook order</label>
-                        <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
-                        <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_depth">In-chat depth</label>
-                        <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>Depth for newly created update entries (default: 4), used by At Depth. Appending preserves the existing depth.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_position">Prompt position</label>
-                        <select id="char_saver_update_entry_position" class="text_pole">
-                            <option value="0">Before Character Definitions</option>
-                            <option value="1">After Character Definitions</option>
-                            <option value="5">Before Example Messages</option>
-                            <option value="6">After Example Messages</option>
-                            <option value="2">Before Author's Note</option>
-                            <option value="3">After Author's Note</option>
-                            <option value="4">At Depth</option>
-                            <option value="7">Outlet</option>
-                        </select>
-                        <small>Exact prompt destination for newly created update entries (default: Before Character Definitions). Appending preserves the existing position.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_role">At Depth role</label>
-                        <select id="char_saver_update_entry_role" class="text_pole">
-                            <option value="0">System</option>
-                            <option value="1">User</option>
-                            <option value="2">Assistant</option>
-                        </select>
-                        <small>Role used only for At Depth. Other positions store the default System role.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_outlet">Outlet name</label>
-                        <input id="char_saver_update_entry_outlet" class="text_pole" type="text" spellcheck="false">
-                        <small>Required for the Outlet position and ignored for other positions.</small>
+                    <div class="inline-drawer">
+                        <div class="inline-drawer-toggle inline-drawer-header">
+                            <b>Advanced placement</b>
+                            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                        </div>
+                        <div class="inline-drawer-content">
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_order">Lorebook order</label>
+                                <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
+                                <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_depth">In-chat depth</label>
+                                <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
+                                <small>Depth for newly created update entries (default: 4), used by At Depth. Appending preserves the existing depth.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_position">Prompt position</label>
+                                <select id="char_saver_update_entry_position" class="text_pole">
+                                    <option value="0">Before Character Definitions</option>
+                                    <option value="1">After Character Definitions</option>
+                                    <option value="5">Before Example Messages</option>
+                                    <option value="6">After Example Messages</option>
+                                    <option value="2">Before Author's Note</option>
+                                    <option value="3">After Author's Note</option>
+                                    <option value="4">At Depth</option>
+                                    <option value="7">Outlet</option>
+                                </select>
+                                <small>Where new update entries are injected into the prompt (default: Before Character Definitions). Appending preserves the existing position.</small>
+                            </div>
+                            <div id="char_saver_update_role_row" class="marginBot5">
+                                <label for="char_saver_update_entry_role">At Depth role</label>
+                                <select id="char_saver_update_entry_role" class="text_pole">
+                                    <option value="0">System</option>
+                                    <option value="1">User</option>
+                                    <option value="2">Assistant</option>
+                                </select>
+                                <small>Message role used when Position is At Depth.</small>
+                            </div>
+                            <div id="char_saver_update_outlet_row" class="marginBot5">
+                                <label for="char_saver_update_entry_outlet">Outlet name</label>
+                                <input id="char_saver_update_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                                <small>Required when Position is Outlet.</small>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
 
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                    <span class="char_saver_drawer_title">
+                        <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                        <span id="char_saver_decision_status" class="char_saver_status_badge"></span>
+                    </span>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -197,7 +244,7 @@
                             <input id="char_saver_use_decision_model" type="checkbox">
                             <span>Review updates with a decision model</span>
                         </label>
-                        <small>Updates are saved as separate numbered entries, deactivated, and only activated once the decision model confirms a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). A clear NO or manual History action is final; errors, timeouts, cancellation, or activation failures keep the block for retry. Only explicitly retryable entries are reused.</small>
+                        <small>Checks whether each update is truly about the same character and adds new information not already saved. Approved updates are activated automatically; clearly rejected ones stay deactivated in History (and you can still override them there). Temporary errors keep the block for retry.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
@@ -211,7 +258,12 @@
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_api_key">API key</label>
-                        <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                        <div class="char_saver_input_row">
+                            <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                            <div id="char_saver_toggle_api_key_button" class="menu_button menu_button_icon" title="Show or hide API key">
+                                <i class="fa-solid fa-eye"></i>
+                            </div>
+                        </div>
                         <small>Stored in the extension settings and sent as Authorization: Bearer.</small>
                     </div>
                     <div class="marginBot5">
@@ -225,9 +277,9 @@
                         <small>Decision models (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
                     </div>
                     <div class="marginBot5">
-                        <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
+                        <label for="char_saver_decision_noul_threshold">Strictness / activation threshold (noul)</label>
                         <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
-                        <small>Minimum probability (0..1) per question — an update is confirmed only if every question reaches it. Calibrate on your own data via the decision log; 0.5 is a neutral starting point.</small>
+                        <small>Higher = stricter (only clearly new, lasting facts pass). Lower = more permissive. An update passes only if every check reaches this score (0..1; 0.5 is a balanced starting point).</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_max_tokens">Max tokens</label>
@@ -244,14 +296,14 @@
                             <i class="fa-solid fa-vial"></i>
                             <span>Test decision model</span>
                         </div>
-                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or noul). The result is also written to the decision log.</small>
+                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or score). The result is also written to the decision log.</small>
                     </div>
                 </div>
             </div>
 
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b><i class="fa-solid fa-circle-info"></i> How it works</b>
+                    <b><i class="fa-solid fa-circle-info"></i> How it works &amp; Prompt setup</b>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -260,8 +312,21 @@
                         <li><b>Character Creation:</b> extracts the name and description of a new character and creates a lorebook entry for it.</li>
                         <li><b>Character Updates:</b> appends to the character's update entry or saves separate numbered entries, depending on the setting above.</li>
                         <li>Successfully processed blocks are removed from the message; failed saves and retryable decision errors keep the block for a later retry.</li>
-                        <li>With the decision model enabled, each update gets a separate numbered entry and stays deactivated until confirmed. A clear NO is final; errors keep the block for retry.</li>
+                        <li>With the decision model enabled, each update gets a separate numbered entry and stays deactivated until confirmed. Rejected updates stay in History so you can inspect or activate them manually.</li>
                     </ul>
+                    <div class="marginBot5 char_saver_inline_actions">
+                        <div class="char_saver_quick_buttons">
+                            <div id="char_saver_copy_prompt_classic_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-copy"></i>
+                                <span>Copy classic prompt</span>
+                            </div>
+                            <div id="char_saver_copy_prompt_contract_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-copy"></i>
+                                <span>Copy XML prompt</span>
+                            </div>
+                        </div>
+                        <small>Copies ready-to-paste instructions (using your current delimiters) for your System Prompt or Character Card.</small>
+                    </div>
                 </div>
             </div>
         </div>

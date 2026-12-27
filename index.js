@@ -64,6 +64,9 @@ const defaultSettings = {
 
     // Log of decision-model requests and answers (shown via the decision log window)
     decisionLog: [],
+
+    // Visually fold open delimiter blocks into collapsible chips in chat DOM
+    collapseBlocksInChat: true,
 };
 
 // Current settings (will be loaded from extension_settings)
@@ -295,6 +298,292 @@ function refreshUpdateModeControl() {
     input.disabled = decisionEnabled;
 }
 
+function setStatusBadge(el, text, variant = 'is-muted') {
+    if (!el) return;
+    if (!text) {
+        el.textContent = '';
+        el.hidden = true;
+        return;
+    }
+    el.textContent = text;
+    el.hidden = false;
+    el.className = `char_saver_status_badge ${variant}`;
+}
+
+function validatePlacementSettings() {
+    const problems = [];
+    if (entryNumberSetting('characterEntryPosition', 0, 7) === 7
+        && !String(settings.characterEntryOutletName ?? '').trim()) {
+        problems.push('Character creation position is set to Outlet, but Outlet name is empty; new character entries cannot be saved.');
+    }
+    if (entryNumberSetting('updateEntryPosition', 0, 7) === 7
+        && !String(settings.updateEntryOutletName ?? '').trim()) {
+        problems.push('Character update position is set to Outlet, but Outlet name is empty; new update entries cannot be saved.');
+    }
+    return problems;
+}
+
+function refreshPlacementControls() {
+    const charPos = entryNumberSetting('characterEntryPosition', 0, 7);
+    const updatePos = entryNumberSetting('updateEntryPosition', 0, 7);
+    const charRoleRow = document.getElementById('char_saver_character_role_row');
+    const charOutletRow = document.getElementById('char_saver_character_outlet_row');
+    const updateRoleRow = document.getElementById('char_saver_update_role_row');
+    const updateOutletRow = document.getElementById('char_saver_update_outlet_row');
+    if (charRoleRow) charRoleRow.hidden = charPos !== 4;
+    if (charOutletRow) charOutletRow.hidden = charPos !== 7;
+    if (updateRoleRow) updateRoleRow.hidden = updatePos !== 4;
+    if (updateOutletRow) updateOutletRow.hidden = updatePos !== 7;
+
+    const warning = document.getElementById('char_saver_placement_warning');
+    if (warning) {
+        const problems = validatePlacementSettings();
+        warning.textContent = problems.join(' ');
+        warning.hidden = problems.length === 0;
+    }
+}
+
+function refreshLorebookStatus() {
+    const statusEl = document.getElementById('char_saver_lorebook_status');
+    const declinedNotice = document.getElementById('char_saver_lorebook_declined_notice');
+    const scope = settings.lorebookScope === 'character' ? 'character' : 'chat';
+    const configured = getConfiguredLorebookName();
+    if (statusEl) {
+        if (configured && world_names.includes(configured)) {
+            statusEl.textContent = scope === 'character'
+                ? `Active for this chat: ${configured} (from character card)`
+                : `Active for this chat: ${configured} (chat setting)`;
+        } else if (configured) {
+            statusEl.textContent = `Configured lorebook "${configured}" was not found.`;
+        } else if (isLorebookAskDeclined()) {
+            statusEl.textContent = 'No lorebook active (automatic prompt skipped for this chat).';
+        } else {
+            statusEl.textContent = 'No lorebook active yet.';
+        }
+    }
+    if (declinedNotice) {
+        declinedNotice.hidden = !isLorebookAskDeclined() || (!!configured && world_names.includes(configured));
+    }
+}
+
+function refreshDecisionStatus() {
+    const badge = document.getElementById('char_saver_decision_status');
+    if (!badge) return;
+    const conn = getDecisionConnection();
+    const configured = !!conn.baseUrl;
+    if (settings.useDecisionModel === true && !configured) {
+        setStatusBadge(badge, 'Missing setup', 'is-warning');
+    } else if (settings.useDecisionModel === true) {
+        setStatusBadge(badge, 'Active', 'is-ok');
+    } else if (configured) {
+        setStatusBadge(badge, 'Ready', 'is-muted');
+    } else {
+        setStatusBadge(badge, 'Not configured', 'is-muted');
+    }
+}
+
+function refreshHeaderStatus() {
+    const headerBadge = document.getElementById('char_saver_header_status');
+    const retryCount = document.getElementById('char_saver_retry_count');
+    const openCount = Array.isArray(chat) ? findOpenBlockMessageIds(chat).length : 0;
+    if (retryCount) {
+        retryCount.textContent = openCount > 0 ? ` (${openCount})` : '';
+    }
+    if (!headerBadge) return;
+    if (isPausedForChat()) {
+        setStatusBadge(headerBadge, 'Paused', 'is-warning');
+    } else if (openCount > 0) {
+        setStatusBadge(headerBadge, `${openCount} open`, 'is-warning');
+    } else if (validateDelimiterSettings().length > 0 || validatePlacementSettings().length > 0) {
+        setStatusBadge(headerBadge, 'Check settings', 'is-warning');
+    } else if (settings.useDecisionModel === true && !getDecisionConnection().baseUrl) {
+        setStatusBadge(headerBadge, 'Decision setup missing', 'is-warning');
+    } else {
+        const configured = getConfiguredLorebookName();
+        if (!configured || !world_names.includes(configured)) {
+            setStatusBadge(headerBadge, isLorebookAskDeclined() ? 'Skipped' : 'No lorebook', 'is-muted');
+        } else {
+            setStatusBadge(headerBadge, '', 'is-ok');
+        }
+    }
+}
+
+function refreshStatusUi() {
+    const stemCapLabel = document.getElementById('char_saver_stem_cap_label');
+    if (stemCapLabel) stemCapLabel.textContent = String(MAX_STEM_PROMPT_CHARS);
+    refreshPlacementControls();
+    refreshLorebookStatus();
+    refreshDecisionStatus();
+    refreshHeaderStatus();
+}
+
+function resetLorebookDecline() {
+    if (!chat_metadata || !Object.hasOwn(chat_metadata, LOREBOOK_DECLINED_METADATA_KEY)) return false;
+    delete chat_metadata[LOREBOOK_DECLINED_METADATA_KEY];
+    saveMetadata();
+    refreshStatusUi();
+    if (typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
+        toastr.info('Character Saver will ask for a lorebook again when the next block arrives.', MODULE_NAME);
+    }
+    return true;
+}
+
+function buildPromptTemplate(kind = 'classic') {
+    const cs = settings.startDelimiter || '<!-- new character start';
+    const ce = settings.endDelimiter || 'new character end -->';
+    const us = settings.updateStartDelimiter || '<!-- update character start';
+    const ue = settings.updateEndDelimiter || 'update character end -->';
+    if (kind === 'contract') {
+        return [
+            `When introducing a new NPC, wrap their profile between \`${cs}\` and \`${ce}\`:`,
+            cs,
+            '<npc name="Full Name" timestamp="YYYY-MM-DDTHH:mm" color="#RRGGBB">',
+            '- Age= 30',
+            '- Role= Innkeeper',
+            '- head= ...',
+            '- body= ...',
+            '- Behaviour= ...',
+            '- Trait= ...',
+            '</npc>',
+            ce,
+            '',
+            `When an existing NPC gains new lasting traits, relationships, goals, or changes, wrap the update between \`${us}\` and \`${ue}\`:`,
+            us,
+            '<npc_update name="Full Name" timestamp="YYYY-MM-DDTHH:mm">',
+            '- Trait= Newly revealed enduring trait',
+            '- Relationships= [Other Name] role= friend; feelings= ...',
+            '</npc_update>',
+            ue,
+        ].join('\n');
+    }
+    return [
+        `When introducing a new NPC, provide a quick full description between \`${cs}\` and \`${ce}\`. Include the character's Name.`,
+        cs,
+        'Name: John Doe',
+        '**Physical description:** Tall, lean, short brown hair, blue eyes.',
+        '**Mannerisms:** Speaks slowly, taps his fingers when thinking.',
+        ce,
+        '',
+        `When updating an existing NPC with new information, place the update between \`${us}\` and \`${ue}\`. Include the character's Name.`,
+        us,
+        'Name: John Doe',
+        '**Status update:** Promoted to Captain.',
+        '**New equipment:** Now wears a ceremonial sword.',
+        ue,
+    ].join('\n');
+}
+
+async function copyPromptTemplate(kind = 'classic') {
+    const text = buildPromptTemplate(kind);
+    const label = kind === 'contract' ? 'XML / contract' : 'classic';
+    try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+        } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body?.appendChild(area);
+            area.select?.();
+            document.execCommand?.('copy');
+            area.remove?.();
+        } else {
+            return text;
+        }
+        if (typeof toastr !== 'undefined') {
+            toastr.success(`Copied ${label} prompt template to clipboard.`, MODULE_NAME);
+        }
+        return text;
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] Failed to copy prompt template:`, error);
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('Could not copy automatically. Please copy from the popup.', MODULE_NAME);
+        }
+        if (typeof callGenericPopup === 'function') {
+            await callGenericPopup(
+                `<p>Copy this ${escapeHtml(label)} prompt template:</p><pre style="white-space:pre-wrap;max-height:320px;overflow:auto">${escapeHtml(text)}</pre>`,
+                POPUP_TYPE.TEXT,
+                '',
+                { wide: true, large: true, okButton: 'Close' }
+            );
+        }
+        return text;
+    }
+}
+
+function summarizeOpenBlock(block, kind) {
+    const parsed = kind === 'update' ? parseUpdateBlock(block) : parseCharacterBlock(block);
+    const label = kind === 'update' ? 'Update' : 'New character';
+    return parsed?.name ? `${label}: ${parsed.name}` : `${label} (open block)`;
+}
+
+function decorateChatBlocks() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function' || typeof document.createElement !== 'function') {
+        return;
+    }
+    const existingChips = document.querySelectorAll('.char_saver_inline_block');
+    for (const chip of existingChips) {
+        const raw = chip.dataset?.rawBlock;
+        if (raw && chip.parentNode) {
+            chip.parentNode.replaceChild(document.createTextNode(raw), chip);
+        }
+    }
+    if (settings.collapseBlocksInChat === false) return;
+
+    const mesNodes = document.querySelectorAll('.mes');
+    for (const mesNode of mesNodes) {
+        const mesIdAttr = mesNode.getAttribute?.('mesid');
+        const messageId = mesIdAttr !== null && mesIdAttr !== undefined ? Number(mesIdAttr) : NaN;
+        const message = Number.isInteger(messageId) ? chat[messageId] : null;
+        if (!message || message.is_user || message.is_system || typeof message.mes !== 'string') continue;
+        const charBlocks = detectCharacterBlocks(message.mes).map(block => ({ block, kind: 'character' }));
+        const updateBlocks = detectUpdateBlocks(message.mes).map(block => ({ block, kind: 'update' }));
+        const allBlocks = [...charBlocks, ...updateBlocks];
+        if (!allBlocks.length) continue;
+
+        const textEl = mesNode.querySelector?.('.mes_text');
+        if (!textEl || typeof textEl.innerHTML !== 'string') continue;
+        let html = textEl.innerHTML;
+        let changed = false;
+        for (const { block, kind } of allBlocks) {
+            const escaped = escapeHtml(block);
+            const summary = summarizeOpenBlock(block, kind);
+            const chip = `<details class="char_saver_inline_block" data-message-id="${messageId}" data-raw-block="${escaped}">`
+                + `<summary><span>Character Saver · ${escapeHtml(summary)}</span>`
+                + `<button type="button" class="char_saver_inline_retry" data-message-id="${messageId}">Retry</button>`
+                + `</summary><pre>${escaped}</pre></details>`;
+            if (html.includes(block)) {
+                html = html.split(block).join(chip);
+                changed = true;
+            } else if (html.includes(escaped)) {
+                html = html.split(escaped).join(chip);
+                changed = true;
+            }
+        }
+        if (!changed) continue;
+        textEl.innerHTML = html;
+        const buttons = textEl.querySelectorAll?.('.char_saver_inline_retry') || [];
+        for (const button of buttons) {
+            button.addEventListener('click', async event => {
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                const targetId = Number(button.dataset?.messageId);
+                if (!Number.isInteger(targetId)) return;
+                if (isPausedForChat()) {
+                    if (typeof toastr !== 'undefined') toastr.warning('Unpause this chat before retrying open blocks.', MODULE_NAME);
+                    return;
+                }
+                button.disabled = true;
+                button.textContent = 'Retrying…';
+                await handleMessageReceived(targetId, 'retry', true, createProcessingContext());
+                refreshStatusUi();
+                decorateChatBlocks();
+            });
+        }
+    }
+}
+
 /**
  * Renders the extension settings UI
  */
@@ -309,7 +598,10 @@ async function renderSettings() {
     container.innerHTML = `<div class="character_saver_settings">
     <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>Character Saver</b>
+            <span class="char_saver_drawer_title">
+                <b>Character Saver</b>
+                <span id="char_saver_header_status" class="char_saver_status_badge" hidden></span>
+            </span>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -322,10 +614,18 @@ async function renderSettings() {
             </div>
 
             <div class="marginBot5">
+                <label class="checkbox_label" for="char_saver_collapse_blocks_in_chat">
+                    <input id="char_saver_collapse_blocks_in_chat" type="checkbox">
+                    <span>Hide open delimiter blocks behind a chip in chat</span>
+                </label>
+                <small>Keeps your story clean while an update is waiting or failed. The underlying message text is never changed — click the chip to inspect or retry.</small>
+            </div>
+
+            <div class="marginBot5">
                 <div class="char_saver_quick_buttons">
                     <div id="char_saver_retry_open_blocks_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-rotate-right"></i>
-                        <span>Retry open blocks</span>
+                        <span>Retry open blocks<span id="char_saver_retry_count"></span></span>
                     </div>
                     <div id="char_saver_recent_entries_button" class="menu_button menu_button_icon">
                         <i class="fa-solid fa-clock-rotate-left"></i>
@@ -336,10 +636,11 @@ async function renderSettings() {
                         <span>Decision log</span>
                     </div>
                 </div>
-                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the 4000-character cap caused the failure. History shows the last saved characters and updates (deactivate or delete them there). The decision log shows every decision-model request with its answer. History and Decision log open in a new window.</small>
+                <small>Retry open blocks reprocesses waiting delimiter blocks in this chat, oldest first; shorten the character stem first if the <span id="char_saver_stem_cap_label">400000</span>-character cap caused the failure. History shows the last saved characters and updates (filter, inspect, activate/deactivate, or delete them there). The decision log shows every decision-model request with its answer.</small>
             </div>
 
             <div id="char_saver_delimiter_warning" class="char_saver_warning" hidden></div>
+            <div id="char_saver_placement_warning" class="char_saver_warning" hidden></div>
 
             <hr class="sysHR">
 
@@ -360,12 +661,28 @@ async function renderSettings() {
                     <div class="marginBot5">
                         <label for="char_saver_lorebook_select">Selected lorebook</label>
                         <select id="char_saver_lorebook_select" class="text_pole"></select>
-                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating a new lorebook when a character appears.</small>
+                        <div id="char_saver_lorebook_status" class="char_saver_hint"></div>
+                        <small>Lorebook where new characters and updates are saved; it is also attached as the active chat lorebook. "(not set)" asks before creating or picking a lorebook when a character appears.</small>
+                    </div>
+                    <div id="char_saver_lorebook_declined_notice" class="char_saver_warning" hidden>
+                        <span>Automatic lorebook creation was skipped for this chat. New blocks stay in the messages until you pick a lorebook or ask again.</span>
+                        <div class="char_saver_inline_actions">
+                            <div id="char_saver_reset_lorebook_decline_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-rotate-left"></i>
+                                <span>Ask again for this chat</span>
+                            </div>
+                        </div>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_new_lorebook_name">Create new lorebook</label>
-                        <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
-                        <small>Type a name and press Enter. The new lorebook is created and selected. Names must not contain ":".</small>
+                        <div class="char_saver_input_row">
+                            <input id="char_saver_new_lorebook_name" class="text_pole" type="text" placeholder="My Lorebook" spellcheck="false">
+                            <div id="char_saver_create_lorebook_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-plus"></i>
+                                <span>Create</span>
+                            </div>
+                        </div>
+                        <small>Type a name and click Create (or press Enter). The new lorebook is created and selected. Names must not contain ":".</small>
                     </div>
                 </div>
             </div>
@@ -386,43 +703,51 @@ async function renderSettings() {
                         <input id="char_saver_end_delimiter" class="text_pole" type="text" placeholder="new character end -->" spellcheck="false">
                         <small>Marks the end of a character introduction block.</small>
                     </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_order">Lorebook order</label>
-                        <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
-                        <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_depth">In-chat depth</label>
-                        <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>Depth for newly created character entries (default: 4), used by the At Depth position. Existing entries are not changed.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_position">Prompt position</label>
-                        <select id="char_saver_character_entry_position" class="text_pole">
-                            <option value="0">Before Character Definitions</option>
-                            <option value="1">After Character Definitions</option>
-                            <option value="5">Before Example Messages</option>
-                            <option value="6">After Example Messages</option>
-                            <option value="2">Before Author's Note</option>
-                            <option value="3">After Author's Note</option>
-                            <option value="4">At Depth</option>
-                            <option value="7">Outlet</option>
-                        </select>
-                        <small>Exact prompt destination for newly created character entries (default: Before Character Definitions).</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_role">At Depth role</label>
-                        <select id="char_saver_character_entry_role" class="text_pole">
-                            <option value="0">System</option>
-                            <option value="1">User</option>
-                            <option value="2">Assistant</option>
-                        </select>
-                        <small>Role used only for At Depth. Other positions store the default System role.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_character_entry_outlet">Outlet name</label>
-                        <input id="char_saver_character_entry_outlet" class="text_pole" type="text" spellcheck="false">
-                        <small>Required for the Outlet position and ignored for other positions.</small>
+                    <div class="inline-drawer">
+                        <div class="inline-drawer-toggle inline-drawer-header">
+                            <b>Advanced placement</b>
+                            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                        </div>
+                        <div class="inline-drawer-content">
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_order">Lorebook order</label>
+                                <input id="char_saver_character_entry_order" class="text_pole" type="number" min="0" step="1">
+                                <small>Order for newly created character entries (default: 99). Existing entries are not changed.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_depth">In-chat depth</label>
+                                <input id="char_saver_character_entry_depth" class="text_pole" type="number" min="0" step="1">
+                                <small>Depth for newly created character entries (default: 4), used by the At Depth position. Existing entries are not changed.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_character_entry_position">Prompt position</label>
+                                <select id="char_saver_character_entry_position" class="text_pole">
+                                    <option value="0">Before Character Definitions</option>
+                                    <option value="1">After Character Definitions</option>
+                                    <option value="5">Before Example Messages</option>
+                                    <option value="6">After Example Messages</option>
+                                    <option value="2">Before Author's Note</option>
+                                    <option value="3">After Author's Note</option>
+                                    <option value="4">At Depth</option>
+                                    <option value="7">Outlet</option>
+                                </select>
+                                <small>Where new character entries are injected into the prompt (default: Before Character Definitions).</small>
+                            </div>
+                            <div id="char_saver_character_role_row" class="marginBot5">
+                                <label for="char_saver_character_entry_role">At Depth role</label>
+                                <select id="char_saver_character_entry_role" class="text_pole">
+                                    <option value="0">System</option>
+                                    <option value="1">User</option>
+                                    <option value="2">Assistant</option>
+                                </select>
+                                <small>Message role used when Position is At Depth.</small>
+                            </div>
+                            <div id="char_saver_character_outlet_row" class="marginBot5">
+                                <label for="char_saver_character_entry_outlet">Outlet name</label>
+                                <input id="char_saver_character_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                                <small>Required when Position is Outlet.</small>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -438,10 +763,10 @@ async function renderSettings() {
                             <input id="char_saver_separate_update_entries" type="checkbox">
                             <span>Save each update as a separate entry</span>
                         </label>
-                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Required while the decision model is enabled; reviewed updates always use separate numbered entries.</small>
+                        <small>Off: updates are appended to one "Update for [Name]" entry. On: each update gets its own numbered entry ("Update [Name] #1", "Update [Name] #2", ...). Numbers keep increasing, even after entries are deleted. Always on while the decision model is enabled.</small>
                     </div>
                     <div class="marginBot5">
-                        <small><b>NPC contract:</b> Structured &lt;npc_update&gt; blocks with - Attribute= lines are filtered against NPC_intro_switch and NPC_evolve_switch before any save and always use separate numbered entries. The decision connection is required for semantic checks; errors keep the block for retry. Updates for an NPC introduced in the same reply are merged into its creation. Legacy formats keep the behavior above.</small>
+                        <small><b>Structured NPC updates:</b> &lt;npc_update&gt; blocks with <code>- Attribute=</code> lines are checked against the NPC schema and reviewed by the decision model before saving, always as separate numbered entries. Updates for an NPC introduced in the same reply are merged into its creation. Free-text updates keep the behavior above.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_update_start_delimiter">Start delimiter</label>
@@ -453,50 +778,61 @@ async function renderSettings() {
                         <input id="char_saver_update_end_delimiter" class="text_pole" type="text" placeholder="update character end -->" spellcheck="false">
                         <small>Marks the end of a character update block.</small>
                     </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_order">Lorebook order</label>
-                        <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
-                        <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_depth">In-chat depth</label>
-                        <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
-                        <small>Depth for newly created update entries (default: 4), used by At Depth. Appending preserves the existing depth.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_position">Prompt position</label>
-                        <select id="char_saver_update_entry_position" class="text_pole">
-                            <option value="0">Before Character Definitions</option>
-                            <option value="1">After Character Definitions</option>
-                            <option value="5">Before Example Messages</option>
-                            <option value="6">After Example Messages</option>
-                            <option value="2">Before Author's Note</option>
-                            <option value="3">After Author's Note</option>
-                            <option value="4">At Depth</option>
-                            <option value="7">Outlet</option>
-                        </select>
-                        <small>Exact prompt destination for newly created update entries (default: Before Character Definitions). Appending preserves the existing position.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_role">At Depth role</label>
-                        <select id="char_saver_update_entry_role" class="text_pole">
-                            <option value="0">System</option>
-                            <option value="1">User</option>
-                            <option value="2">Assistant</option>
-                        </select>
-                        <small>Role used only for At Depth. Other positions store the default System role.</small>
-                    </div>
-                    <div class="marginBot5">
-                        <label for="char_saver_update_entry_outlet">Outlet name</label>
-                        <input id="char_saver_update_entry_outlet" class="text_pole" type="text" spellcheck="false">
-                        <small>Required for the Outlet position and ignored for other positions.</small>
+                    <div class="inline-drawer">
+                        <div class="inline-drawer-toggle inline-drawer-header">
+                            <b>Advanced placement</b>
+                            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                        </div>
+                        <div class="inline-drawer-content">
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_order">Lorebook order</label>
+                                <input id="char_saver_update_entry_order" class="text_pole" type="number" min="0" step="1">
+                                <small>Order for newly created update entries (default: 100). Appending to an existing update entry preserves its order.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_depth">In-chat depth</label>
+                                <input id="char_saver_update_entry_depth" class="text_pole" type="number" min="0" step="1">
+                                <small>Depth for newly created update entries (default: 4), used by At Depth. Appending preserves the existing depth.</small>
+                            </div>
+                            <div class="marginBot5">
+                                <label for="char_saver_update_entry_position">Prompt position</label>
+                                <select id="char_saver_update_entry_position" class="text_pole">
+                                    <option value="0">Before Character Definitions</option>
+                                    <option value="1">After Character Definitions</option>
+                                    <option value="5">Before Example Messages</option>
+                                    <option value="6">After Example Messages</option>
+                                    <option value="2">Before Author's Note</option>
+                                    <option value="3">After Author's Note</option>
+                                    <option value="4">At Depth</option>
+                                    <option value="7">Outlet</option>
+                                </select>
+                                <small>Where new update entries are injected into the prompt (default: Before Character Definitions). Appending preserves the existing position.</small>
+                            </div>
+                            <div id="char_saver_update_role_row" class="marginBot5">
+                                <label for="char_saver_update_entry_role">At Depth role</label>
+                                <select id="char_saver_update_entry_role" class="text_pole">
+                                    <option value="0">System</option>
+                                    <option value="1">User</option>
+                                    <option value="2">Assistant</option>
+                                </select>
+                                <small>Message role used when Position is At Depth.</small>
+                            </div>
+                            <div id="char_saver_update_outlet_row" class="marginBot5">
+                                <label for="char_saver_update_entry_outlet">Outlet name</label>
+                                <input id="char_saver_update_entry_outlet" class="text_pole" type="text" spellcheck="false">
+                                <small>Required when Position is Outlet.</small>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
 
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                    <span class="char_saver_drawer_title">
+                        <b><i class="fa-solid fa-brain"></i> Decision Model</b>
+                        <span id="char_saver_decision_status" class="char_saver_status_badge"></span>
+                    </span>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -505,7 +841,7 @@ async function renderSettings() {
                             <input id="char_saver_use_decision_model" type="checkbox">
                             <span>Review updates with a decision model</span>
                         </label>
-                        <small>Updates are saved as separate numbered entries, deactivated, and only activated once the decision model confirms a relevant, non-redundant extension of the existing character (two checks: about the same character, and new information not already in the stem). A clear NO or manual History action is final; errors, timeouts, cancellation, or activation failures keep the block for retry. Only explicitly retryable entries are reused.</small>
+                        <small>Checks whether each update is truly about the same character and adds new information not already saved. Approved updates are activated automatically; clearly rejected ones stay deactivated in History (and you can still override them there). Temporary errors keep the block for retry.</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_base_url">Base URL</label>
@@ -519,7 +855,12 @@ async function renderSettings() {
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_api_key">API key</label>
-                        <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                        <div class="char_saver_input_row">
+                            <input id="char_saver_decision_api_key" class="text_pole" type="password" placeholder="sk-...">
+                            <div id="char_saver_toggle_api_key_button" class="menu_button menu_button_icon" title="Show or hide API key">
+                                <i class="fa-solid fa-eye"></i>
+                            </div>
+                        </div>
                         <small>Stored in the extension settings and sent as Authorization: Bearer.</small>
                     </div>
                     <div class="marginBot5">
@@ -533,9 +874,9 @@ async function renderSettings() {
                         <small>Decision models (OpenRouter/NanoGPT) use their typed-questions API, not chat completions. "Auto" detects a base URL ending in /decisions or /systemone.</small>
                     </div>
                     <div class="marginBot5">
-                        <label for="char_saver_decision_noul_threshold">Activation threshold (noul)</label>
+                        <label for="char_saver_decision_noul_threshold">Strictness / activation threshold (noul)</label>
                         <input id="char_saver_decision_noul_threshold" class="text_pole" type="number" min="0" max="1" step="0.05">
-                        <small>Minimum probability (0..1) per question — an update is confirmed only if every question reaches it. Calibrate on your own data via the decision log; 0.5 is a neutral starting point.</small>
+                        <small>Higher = stricter (only clearly new, lasting facts pass). Lower = more permissive. An update passes only if every check reaches this score (0..1; 0.5 is a balanced starting point).</small>
                     </div>
                     <div class="marginBot5">
                         <label for="char_saver_decision_max_tokens">Max tokens</label>
@@ -552,14 +893,14 @@ async function renderSettings() {
                             <i class="fa-solid fa-vial"></i>
                             <span>Test decision model</span>
                         </div>
-                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or noul). The result is also written to the decision log.</small>
+                        <small>Sends a sample relevance question through the connection above and shows the raw answer plus the parsed YES/NO (or score). The result is also written to the decision log.</small>
                     </div>
                 </div>
             </div>
 
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b><i class="fa-solid fa-circle-info"></i> How it works</b>
+                    <b><i class="fa-solid fa-circle-info"></i> How it works &amp; Prompt setup</b>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -568,8 +909,21 @@ async function renderSettings() {
                         <li><b>Character Creation:</b> extracts the name and description of a new character and creates a lorebook entry for it.</li>
                         <li><b>Character Updates:</b> appends to the character's update entry or saves separate numbered entries, depending on the setting above.</li>
                         <li>Successfully processed blocks are removed from the message; failed saves and retryable decision errors keep the block for a later retry.</li>
-                        <li>With the decision model enabled, each update gets a separate numbered entry and stays deactivated until confirmed. A clear NO is final; errors keep the block for retry.</li>
+                        <li>With the decision model enabled, each update gets a separate numbered entry and stays deactivated until confirmed. Rejected updates stay in History so you can inspect or activate them manually.</li>
                     </ul>
+                    <div class="marginBot5 char_saver_inline_actions">
+                        <div class="char_saver_quick_buttons">
+                            <div id="char_saver_copy_prompt_classic_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-copy"></i>
+                                <span>Copy classic prompt</span>
+                            </div>
+                            <div id="char_saver_copy_prompt_contract_button" class="menu_button menu_button_icon">
+                                <i class="fa-solid fa-copy"></i>
+                                <span>Copy XML prompt</span>
+                            </div>
+                        </div>
+                        <small>Copies ready-to-paste instructions (using your current delimiters) for your System Prompt or Character Card.</small>
+                    </div>
                 </div>
             </div>
         </div>
@@ -583,13 +937,17 @@ async function renderSettings() {
     const updateEndInput = document.getElementById('char_saver_update_end_delimiter');
     const separateUpdatesInput = document.getElementById('char_saver_separate_update_entries');
     const pausedForChatInput = document.getElementById('char_saver_paused_for_chat');
+    const collapseBlocksInput = document.getElementById('char_saver_collapse_blocks_in_chat');
     const lorebookScopeInput = document.getElementById('char_saver_lorebook_scope');
     const lorebookSelectInput = document.getElementById('char_saver_lorebook_select');
     const newLorebookNameInput = document.getElementById('char_saver_new_lorebook_name');
+    const createLorebookButton = document.getElementById('char_saver_create_lorebook_button');
+    const resetLorebookDeclineButton = document.getElementById('char_saver_reset_lorebook_decline_button');
     const decisionToggleInput = document.getElementById('char_saver_use_decision_model');
     const decisionBaseUrlInput = document.getElementById('char_saver_decision_base_url');
     const decisionModelInput = document.getElementById('char_saver_decision_model');
     const decisionApiKeyInput = document.getElementById('char_saver_decision_api_key');
+    const toggleApiKeyButton = document.getElementById('char_saver_toggle_api_key_button');
     const decisionApiModeInput = document.getElementById('char_saver_decision_api_mode');
     const decisionNoulThresholdInput = document.getElementById('char_saver_decision_noul_threshold');
     const decisionMaxTokensInput = document.getElementById('char_saver_decision_max_tokens');
@@ -598,6 +956,8 @@ async function renderSettings() {
     const decisionLogButton = document.getElementById('char_saver_decision_log_button');
     const recentEntriesButton = document.getElementById('char_saver_recent_entries_button');
     const retryOpenBlocksButton = document.getElementById('char_saver_retry_open_blocks_button');
+    const copyPromptClassicButton = document.getElementById('char_saver_copy_prompt_classic_button');
+    const copyPromptContractButton = document.getElementById('char_saver_copy_prompt_contract_button');
 
     if (lorebookScopeInput) {
         lorebookScopeInput.value = settings.lorebookScope === 'character' ? 'character' : 'chat';
@@ -606,6 +966,7 @@ async function renderSettings() {
             saveSettings();
             activateConfiguredLorebook();
             refreshLorebookSelect(lorebookSelectInput);
+            refreshStatusUi();
         });
     }
 
@@ -614,18 +975,33 @@ async function renderSettings() {
         lorebookSelectInput.addEventListener('change', () => {
             const worldName = lorebookSelectInput.value || null;
             setConfiguredLorebookName(worldName);
+            refreshStatusUi();
             if (worldName) console.log(`[${MODULE_NAME}] Lorebook set to: '${worldName}'`);
         });
     }
 
+    const submitNewLorebook = async () => {
+        if (!newLorebookNameInput) return;
+        const created = await createLorebookFromInput(newLorebookNameInput.value);
+        if (created) {
+            newLorebookNameInput.value = '';
+            refreshLorebookSelect(lorebookSelectInput);
+        }
+        refreshStatusUi();
+    };
+
     if (newLorebookNameInput) {
         newLorebookNameInput.value = '';
-        newLorebookNameInput.addEventListener('change', async () => {
-            const created = await createLorebookFromInput(newLorebookNameInput.value);
-            if (created) {
-                newLorebookNameInput.value = '';
-                refreshLorebookSelect(lorebookSelectInput);
-            }
+        newLorebookNameInput.addEventListener('change', submitNewLorebook);
+    }
+
+    if (createLorebookButton) {
+        createLorebookButton.addEventListener('click', submitNewLorebook);
+    }
+
+    if (resetLorebookDeclineButton) {
+        resetLorebookDeclineButton.addEventListener('click', () => {
+            resetLorebookDecline();
         });
     }
 
@@ -633,6 +1009,16 @@ async function renderSettings() {
         pausedForChatInput.checked = isPausedForChat();
         pausedForChatInput.addEventListener('change', () => {
             setPausedForChat(pausedForChatInput.checked);
+            refreshStatusUi();
+        });
+    }
+
+    if (collapseBlocksInput) {
+        collapseBlocksInput.checked = settings.collapseBlocksInChat !== false;
+        collapseBlocksInput.addEventListener('change', () => {
+            settings.collapseBlocksInChat = collapseBlocksInput.checked;
+            saveSettings();
+            decorateChatBlocks();
         });
     }
 
@@ -673,6 +1059,7 @@ async function renderSettings() {
             if (!Number.isSafeInteger(value) || value < 0 || value > maximum) return;
             settings[key] = value;
             saveSettings();
+            refreshStatusUi();
         });
     };
     const bindEntryOutletSetting = (id, key) => {
@@ -682,6 +1069,7 @@ async function renderSettings() {
         input.addEventListener('input', () => {
             settings[key] = input.value;
             saveSettings();
+            refreshStatusUi();
         });
     };
     bindEntryChoiceSetting('char_saver_character_entry_position', 'characterEntryPosition', 0, 7);
@@ -733,6 +1121,7 @@ async function renderSettings() {
             settings.useDecisionModel = decisionToggleInput.checked;
             saveSettings();
             refreshUpdateModeControl();
+            refreshStatusUi();
         });
     }
 
@@ -741,6 +1130,7 @@ async function renderSettings() {
         decisionBaseUrlInput.addEventListener('input', () => {
             settings.decisionConnection = { ...settings.decisionConnection, baseUrl: decisionBaseUrlInput.value };
             saveSettings();
+            refreshStatusUi();
         });
     }
 
@@ -757,6 +1147,15 @@ async function renderSettings() {
         decisionApiKeyInput.addEventListener('input', () => {
             settings.decisionConnection = { ...settings.decisionConnection, apiKey: decisionApiKeyInput.value };
             saveSettings();
+        });
+    }
+
+    if (toggleApiKeyButton && decisionApiKeyInput) {
+        toggleApiKeyButton.addEventListener('click', () => {
+            const show = decisionApiKeyInput.type === 'password';
+            decisionApiKeyInput.type = show ? 'text' : 'password';
+            const icon = toggleApiKeyButton.querySelector?.('i');
+            if (icon) icon.className = show ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye';
         });
     }
 
@@ -818,7 +1217,20 @@ async function renderSettings() {
         });
     }
 
+    if (copyPromptClassicButton) {
+        copyPromptClassicButton.addEventListener('click', () => {
+            copyPromptTemplate('classic');
+        });
+    }
+
+    if (copyPromptContractButton) {
+        copyPromptContractButton.addEventListener('click', () => {
+            copyPromptTemplate('contract');
+        });
+    }
+
     refreshDelimiterWarning();
+    refreshStatusUi();
 
     console.log(`[${MODULE_NAME}] Settings UI rendered`);
 }
@@ -874,6 +1286,7 @@ function setPausedForChat(paused) {
         delete chat_metadata[PAUSE_METADATA_KEY];
     }
     saveMetadata();
+    refreshStatusUi();
     console.log(`[${MODULE_NAME}] Pause for this chat: ${paused}`);
 }
 
@@ -890,6 +1303,7 @@ eventSource.on(event_types.APP_READY, async () => {
         extensionsMenu.appendChild(settingsButton);
         await renderSettings();
     }
+    decorateChatBlocks();
 });
 
 // Refresh chat-specific settings even when the extensions drawer is closed.
@@ -901,7 +1315,15 @@ eventSource.on(event_types.CHAT_CHANGED, async () => {
     if (container) {
         await renderSettings();
     }
+    refreshStatusUi();
+    decorateChatBlocks();
 });
+
+if (event_types.CHARACTER_MESSAGE_RENDERED) {
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
+        decorateChatBlocks();
+    });
+}
 
 /**
  * Escapes text for safe use in option values and labels
@@ -965,6 +1387,7 @@ function refreshDelimiterWarning() {
     const problems = validateDelimiterSettings();
     warning.textContent = problems.join(' ');
     warning.hidden = problems.length === 0;
+    refreshHeaderStatus();
 }
 
 /**
@@ -1580,6 +2003,7 @@ function declineLorebookAsk() {
     if (!chat_metadata) return;
     chat_metadata[LOREBOOK_DECLINED_METADATA_KEY] = true;
     saveMetadata();
+    refreshStatusUi();
     console.log(`[${MODULE_NAME}] Lorebook creation declined for this chat`);
 }
 
@@ -1608,6 +2032,7 @@ function setConfiguredLorebookName(worldName) {
     if (declinedCleared) delete chat_metadata[LOREBOOK_DECLINED_METADATA_KEY];
     const nativeChanged = syncChatLorebook(worldName);
     if (scope === 'chat' || nativeChanged || declinedCleared) saveMetadata();
+    refreshStatusUi();
 }
 
 /**
@@ -2531,20 +2956,25 @@ body { font-family: sans-serif; background: #1e1f24; color: #dcddde; margin: 0; 
 h1 { font-size: 18px; margin: 0 0 12px; }
 h2 { font-size: 15px; margin: 0 0 8px; }
 .entry { background: #2b2d33; border: 1px solid #3c3f47; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }
+.entry.is-newest { border-color: rgba(126, 226, 168, 0.55); }
 .entry .meta { color: #9fa3ad; font-size: 12px; margin-top: 4px; }
-.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: bold; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: bold; margin-right: 4px; }
 .badge.character { background: #2d4a2d; color: #9fe8a9; }
 .badge.update { background: #2d3a4a; color: #9ec8f0; }
 .badge.yes { background: #2d4a2d; color: #9fe8a9; }
 .badge.no { background: #4a2d2d; color: #f09e9e; }
 .badge.deactivated { background: #4a2d2d; color: #f09e9e; }
+.badge.retry { background: #4a3d20; color: #f0cf80; }
+.badge.manual { background: #3d3f4a; color: #cfd2dc; }
 pre { white-space: pre-wrap; word-break: break-word; background: #232428; padding: 8px; border-radius: 4px; max-height: 220px; overflow: auto; font-size: 12px; }
 details { margin-top: 6px; font-size: 12px; color: #9fa3ad; }
 button { background: #4e5058; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; margin-right: 6px; cursor: pointer; font-size: 12px; }
 button:hover { background: #5d606a; }
 button.danger { background: #7a3030; }
+input, select { background: #2b2d33; color: #dcddde; border: 1px solid #494c57; border-radius: 4px; padding: 4px 8px; font-size: 12px; }
 .empty { color: #9fa3ad; }
-.toolbar { margin-bottom: 12px; }
+.toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.actions { margin-top: 6px; }
 `;
 
 function formatLogTime(timestamp) {
@@ -2553,25 +2983,111 @@ function formatLogTime(timestamp) {
     return new Date(value).toLocaleString();
 }
 
+function getRecentEntryReasonInfo(entry) {
+    if (!entry?.disabled) return null;
+    const retryKey = retryableUpdateKey(entry.worldName, entry.uid);
+    if (retryKey && settings.retryableUpdateEntries?.[retryKey]) {
+        return { label: 'Retry pending', css: 'retry' };
+    }
+    const matchingDecision = getDecisionLog().find(item =>
+        item && item.kind !== 'test'
+        && item.characterName === entry.characterName
+        && (entry.content ? item.update === entry.content : true));
+    if (matchingDecision) {
+        if (matchingDecision.error) return { label: `Error: ${matchingDecision.error}`, css: 'retry' };
+        if (!matchingDecision.confirmed) {
+            const score = typeof matchingDecision.noul === 'number' ? ` (${matchingDecision.noul})` : '';
+            return { label: `Rejected by AI${score}`, css: 'no' };
+        }
+    }
+    return { label: 'Manual', css: 'manual' };
+}
+
+function filterRecentEntries(entries, filters = {}) {
+    const query = String(filters.query || '').trim().toLowerCase();
+    const kind = String(filters.kind || 'all');
+    const status = String(filters.status || 'all');
+    return entries
+        .map((entry, originalIndex) => ({ entry, originalIndex }))
+        .filter(({ entry }) => {
+            if (!entry) return false;
+            if (kind !== 'all' && (entry.kind === 'update' ? 'update' : 'character') !== kind) return false;
+            if (status === 'active' && entry.disabled) return false;
+            if (status === 'deactivated' && !entry.disabled) return false;
+            if (!query) return true;
+            const hay = `${entry.characterName || ''} ${entry.comment || ''} ${entry.worldName || ''} ${entry.content || entry.preview || ''}`.toLowerCase();
+            return hay.includes(query);
+        });
+}
+
+function filterDecisionLogEntries(entries, filters = {}) {
+    const query = String(filters.query || '').trim().toLowerCase();
+    const outcome = String(filters.outcome || 'all');
+    return entries.filter(entry => {
+        if (!entry) return false;
+        if (outcome === 'confirmed' && !entry.confirmed) return false;
+        if (outcome === 'rejected' && (entry.confirmed || entry.error)) return false;
+        if (outcome === 'error' && !entry.error) return false;
+        if (!query) return true;
+        const hay = `${entry.characterName || ''} ${entry.kind || ''} ${entry.error || ''} ${entry.update || ''} ${entry.raw || ''}`.toLowerCase();
+        return hay.includes(query);
+    });
+}
+
+function buildRecentEntriesToolbarHtml(inPopup = false) {
+    const inputClass = inPopup ? 'char-saver-filter-search' : 'char-saver-recent-search';
+    const kindClass = inPopup ? 'char-saver-filter-kind' : 'char-saver-recent-kind';
+    const statusClass = inPopup ? 'char-saver-filter-status' : 'char-saver-recent-status';
+    return `<div class="${inPopup ? 'char-saver-toolbar' : 'toolbar'}">`
+        + `<input type="text" class="${inputClass}" placeholder="Search character or text…" spellcheck="false">`
+        + `<select class="${kindClass}"><option value="all">All types</option><option value="character">Characters</option><option value="update">Updates</option></select>`
+        + `<select class="${statusClass}"><option value="all">All statuses</option><option value="active">Active</option><option value="deactivated">Deactivated</option></select>`
+        + `<small>Newest first · up to ${MAX_RECENT_ENTRIES} entries.</small>`
+        + `</div>`;
+}
+
+function buildDecisionLogToolbarHtml(inPopup = false) {
+    const clearId = inPopup ? '' : ' id="char-saver-clear-decision-log"';
+    return `<div class="${inPopup ? 'char-saver-toolbar' : 'toolbar'}">`
+        + `<button${clearId} class="char-saver-clear-decision-log-btn">Clear log</button>`
+        + `<input type="text" class="char-saver-log-search" placeholder="Search character, update or error…" spellcheck="false">`
+        + `<select class="char-saver-log-outcome"><option value="all">All outcomes</option><option value="confirmed">Confirmed</option><option value="rejected">Rejected</option><option value="error">Errors</option></select>`
+        + `<small>Newest first · up to ${MAX_DECISION_LOG_ENTRIES} requests.</small>`
+        + `</div>`;
+}
+
 /**
  * Rows for the recent-entries (history) list.
  */
-function renderRecentEntriesRows(entries) {
-    if (!entries.length) return '<p class="empty">No entries captured yet.</p>';
-    return entries.map((entry, index) => `
-<div class="entry" data-index="${index}">
+function renderRecentEntriesRows(entries, filters = null) {
+    const items = filters
+        ? filterRecentEntries(entries, filters)
+        : entries.map((entry, originalIndex) => ({ entry, originalIndex }));
+    if (!items.length) {
+        return `<p class="empty">${entries.length ? 'No entries match your filter.' : 'No entries captured yet.'}</p>`;
+    }
+    return items.map(({ entry, originalIndex }) => {
+        const reason = getRecentEntryReasonInfo(entry);
+        const fullText = entry.content || entry.preview || '';
+        const isNewest = originalIndex === 0;
+        const badgePrefix = 'char-saver-badge ';
+        return `
+<div class="entry char-saver-entry${isNewest ? ' is-newest' : ''}" data-index="${originalIndex}">
     <div>
-        <span class="badge ${entry.kind === 'update' ? 'update' : 'character'}">${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</span>
+        <span class="badge ${badgePrefix}${entry.kind === 'update' ? 'update' : 'character'}">${escapeHtml(entry.kind === 'update' ? 'Update' : 'Character')}</span>
         <b>${escapeHtml(entry.characterName || '')}</b> — ${escapeHtml(entry.comment || '')}
-        ${entry.disabled ? '<span class="badge deactivated">deactivated</span>' : ''}
+        ${entry.disabled ? `<span class="badge ${badgePrefix}deactivated">deactivated</span>` : ''}
+        ${reason ? `<span class="badge ${badgePrefix}${reason.css}">${escapeHtml(reason.label)}</span>` : ''}
     </div>
-    <div class="meta">${escapeHtml(entry.worldName || '')} · uid ${escapeHtml(String(entry.uid))} · ${escapeHtml(formatLogTime(entry.timestamp))}</div>
+    <div class="meta">${escapeHtml(entry.worldName || '')} · uid ${escapeHtml(String(entry.uid))} · ${escapeHtml(formatLogTime(entry.timestamp))}${isNewest ? ' · latest' : ''}</div>
     <div class="meta">${escapeHtml(entry.preview || '')}</div>
-    <div style="margin-top:6px">
-        <button class="char-saver-recent-toggle" data-index="${index}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
-        <button class="danger char-saver-recent-delete" data-index="${index}">Delete</button>
+    ${fullText ? `<details><summary>Full saved text</summary><pre>${escapeHtml(fullText)}</pre></details>` : ''}
+    <div class="actions char-saver-actions">
+        <button class="char-saver-recent-toggle" data-index="${originalIndex}">${entry.disabled ? 'Activate' : 'Deactivate'}</button>
+        <button class="danger char-saver-recent-delete" data-index="${originalIndex}">${isNewest ? 'Delete (Undo)' : 'Delete'}</button>
     </div>
-</div>`).join('');
+</div>`;
+    }).join('');
 }
 
 /**
@@ -2580,7 +3096,7 @@ function renderRecentEntriesRows(entries) {
 function buildRecentEntriesDocument(entries) {
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – History</title><style>${WINDOW_CSS}</style></head>`
         + `<body><h1>Character Saver – History</h1>`
-        + `<div class="toolbar"><small>Last captured character and update entries (newest first). Deactivate/activate or delete them directly in the lorebook.</small></div>`
+        + buildRecentEntriesToolbarHtml(false)
         + `<div id="char-saver-recent-list">${renderRecentEntriesRows(entries)}</div>`
         + `</body></html>`;
 }
@@ -2600,6 +3116,61 @@ function openHtmlWindow(windowName, html) {
     return win;
 }
 
+function wireRecentEntriesContainer(container, options = {}) {
+    const { win = null, inPopup = false } = options;
+    const state = { query: '', kind: 'all', status: 'all' };
+    const listEl = container.querySelector?.('#char-saver-recent-list') || container.querySelector?.('.char-saver-recent-list');
+    const searchEl = container.querySelector?.(inPopup ? '.char-saver-filter-search' : '.char-saver-recent-search');
+    const kindEl = container.querySelector?.(inPopup ? '.char-saver-filter-kind' : '.char-saver-recent-kind');
+    const statusEl = container.querySelector?.(inPopup ? '.char-saver-filter-status' : '.char-saver-recent-status');
+
+    const renderList = () => {
+        if (listEl) {
+            listEl.innerHTML = renderRecentEntriesRows(getRecentEntries(), state);
+            bindRowButtons();
+        } else if (win) {
+            rerenderRecentEntriesWindow(win);
+        }
+    };
+
+    const bindRowButtons = () => {
+        const root = listEl || container;
+        const buttons = typeof root.querySelectorAll === 'function' ? root.querySelectorAll('button[data-index]') : [];
+        for (const button of buttons) {
+            button.addEventListener('click', async () => {
+                const entry = getRecentEntries()[Number(button.dataset.index)];
+                if (!entry) return;
+                if (button.classList.contains('char-saver-recent-delete')) {
+                    const message = `Delete the lorebook entry "${entry.comment || entry.uid}" from "${entry.worldName}"?`;
+                    const confirmed = win && typeof win.confirm === 'function'
+                        ? win.confirm(message)
+                        : await callGenericPopup(message, POPUP_TYPE.CONFIRM, '', { okButton: 'Delete' });
+                    if (!confirmed) return;
+                    await deleteRecentEntry(entry.worldName, entry.uid);
+                } else {
+                    await setRecentEntryDisabled(entry.worldName, entry.uid, !entry.disabled);
+                }
+                refreshStatusUi();
+                renderList();
+            });
+        }
+    };
+
+    searchEl?.addEventListener('input', () => {
+        state.query = searchEl.value || '';
+        renderList();
+    });
+    kindEl?.addEventListener('change', () => {
+        state.kind = kindEl.value || 'all';
+        renderList();
+    });
+    statusEl?.addEventListener('change', () => {
+        state.status = statusEl.value || 'all';
+        renderList();
+    });
+    bindRowButtons();
+}
+
 /**
  * Rewrites and rewires the history window after a lorebook change.
  */
@@ -2611,43 +3182,34 @@ function rerenderRecentEntriesWindow(win) {
 }
 
 function wireRecentEntriesButtons(win) {
-    const doc = win.document;
-    const buttons = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('button[data-index]') : [];
-    for (const button of buttons) {
-        button.addEventListener('click', async () => {
-            const entry = getRecentEntries()[Number(button.dataset.index)];
-            if (!entry) return;
-            if (button.classList.contains('char-saver-recent-delete')) {
-                const confirmed = await callGenericPopup(
-                    `Delete the lorebook entry "${entry.comment || entry.uid}" from "${entry.worldName}"?`,
-                    POPUP_TYPE.CONFIRM,
-                    '',
-                    { okButton: 'Delete' }
-                );
-                if (!confirmed) return;
-                await deleteRecentEntry(entry.worldName, entry.uid);
-            } else {
-                await setRecentEntryDisabled(entry.worldName, entry.uid, !entry.disabled);
-            }
-            rerenderRecentEntriesWindow(win);
-        });
-    }
+    wireRecentEntriesContainer(win.document, { win, inPopup: false });
 }
 
 /**
- * Opens the history (recent entries) in a new window. Falls back to a large
- * in-app popup when the window is blocked.
+ * Opens the history (recent entries) in a new window. Falls back to an
+ * interactive in-app popup when the window is blocked.
  */
 function openRecentEntriesWindow() {
     const entries = getRecentEntries();
     const win = openHtmlWindow('charSaverRecentEntries', buildRecentEntriesDocument(entries));
     if (!win) {
-        callGenericPopup(
-            `<div class="char-saver-recent-popup"><h2>Character Saver – History</h2>${renderRecentEntriesRows(entries)}</div>`,
-            POPUP_TYPE.TEXT,
-            '',
-            { wide: true, large: true, okButton: 'Close' }
-        );
+        const hasInteractiveDom = typeof document !== 'undefined' && typeof document.createElement === 'function';
+        if (hasInteractiveDom) {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'char-saver-recent-popup';
+            wrapper.innerHTML = `<h2>Character Saver – History</h2>`
+                + buildRecentEntriesToolbarHtml(true)
+                + `<div class="char-saver-recent-list">${renderRecentEntriesRows(entries)}</div>`;
+            wireRecentEntriesContainer(wrapper, { win: null, inPopup: true });
+            callGenericPopup(wrapper, POPUP_TYPE.TEXT, '', { wide: true, large: true, okButton: 'Close' });
+        } else {
+            callGenericPopup(
+                `<div class="char-saver-recent-popup"><h2>Character Saver – History</h2>${renderRecentEntriesRows(entries)}</div>`,
+                POPUP_TYPE.TEXT,
+                '',
+                { wide: true, large: true, okButton: 'Close' }
+            );
+        }
         return null;
     }
     wireRecentEntriesButtons(win);
@@ -2684,19 +3246,34 @@ function clearDecisionLog() {
     saveSettings();
 }
 
+function decisionSummaryText(entry) {
+    const threshold = Number.isFinite(Number(settings.decisionNoulThreshold)) ? Number(settings.decisionNoulThreshold) : 0.5;
+    if (entry.error) return `Retryable error: ${entry.error}`;
+    if (typeof entry.noul === 'number') {
+        return entry.confirmed
+            ? `Passed (score ${entry.noul} ≥ threshold ${threshold})`
+            : `Rejected (score ${entry.noul} < threshold ${threshold})`;
+    }
+    return entry.confirmed ? 'Approved by decision model' : 'Rejected by decision model';
+}
+
 /**
  * Rows for the decision-log list, shared by the standalone window and the
  * in-app fallback popup.
  */
-function renderDecisionLogRows(entries) {
-    if (!entries.length) return '<p class="empty">No decision requests recorded yet.</p>';
-    return entries.map((entry, index) => `
-<div class="entry" data-index="${index}">
+function renderDecisionLogRows(entries, filters = null) {
+    const items = filters ? filterDecisionLogEntries(entries, filters) : entries;
+    if (!items.length) {
+        return `<p class="empty">${entries.length ? 'No log entries match your filter.' : 'No decision requests recorded yet.'}</p>`;
+    }
+    return items.map((entry, index) => `
+<div class="entry char-saver-entry" data-index="${index}">
     <div>
-        <span class="badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
+        <span class="badge char-saver-badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
         <b>${escapeHtml(entry.characterName || '')}</b>
         <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
     </div>
+    <div class="meta">${escapeHtml(decisionSummaryText(entry))}</div>
     <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${key} ${value === null ? 'n/a' : value}`).join(' · ')}` : ''}</div>
     ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
     <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
@@ -2713,37 +3290,130 @@ function renderDecisionLogRows(entries) {
 function buildDecisionLogDocument(entries) {
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Character Saver – Decision Log</title><style>${WINDOW_CSS}</style></head>`
         + `<body><h1>Character Saver – Decision Log</h1>`
-        + `<div class="toolbar"><button id="char-saver-clear-decision-log">Clear log</button><small>Every decision-model request with the sent data, raw answer and the resulting activation decision (newest first).</small></div>`
+        + buildDecisionLogToolbarHtml(false)
         + `<div id="char-saver-decision-log">${renderDecisionLogRows(entries)}</div>`
         + `</body></html>`;
 }
 
+function wireDecisionLogContainer(container, options = {}) {
+    const { win = null } = options;
+    const state = { query: '', outcome: 'all' };
+    const listEl = container.querySelector?.('#char-saver-decision-log') || container.querySelector?.('.char-saver-decision-log-list');
+    const searchEl = container.querySelector?.('.char-saver-log-search');
+    const outcomeEl = container.querySelector?.('.char-saver-log-outcome');
+    const clearButton = container.getElementById?.('char-saver-clear-decision-log')
+        || container.querySelector?.('.char-saver-clear-decision-log-btn');
+
+    const renderList = () => {
+        if (listEl) {
+            listEl.innerHTML = renderDecisionLogRows(getDecisionLog(), state);
+        } else if (win) {
+            win.document.open();
+            win.document.write(buildDecisionLogDocument(getDecisionLog()));
+            win.document.close();
+            wireDecisionLogContainer(win.document, { win });
+        }
+    };
+
+    searchEl?.addEventListener('input', () => {
+        state.query = searchEl.value || '';
+        renderList();
+    });
+    outcomeEl?.addEventListener('change', () => {
+        state.outcome = outcomeEl.value || 'all';
+        renderList();
+    });
+    if (clearButton) {
+        clearButton.addEventListener('click', () => {
+            const confirmFn = win && typeof win.confirm === 'function'
+                ? message => win.confirm(message)
+                : (typeof window !== 'undefined' && typeof window.confirm === 'function' ? message => window.confirm(message) : () => true);
+            if (!confirmFn('Clear the entire Decision Log?')) return;
+            clearDecisionLog();
+            renderList();
+        });
+    }
+}
+
 /**
- * Opens the decision log in a new window (fallback: large in-app popup).
+ * Opens the decision log in a new window (fallback: interactive in-app popup).
  */
 function openDecisionLogWindow() {
     const entries = getDecisionLog();
     const html = buildDecisionLogDocument(entries);
     const win = openHtmlWindow('charSaverDecisionLog', html);
     if (!win) {
-        callGenericPopup(
-            `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${renderDecisionLogRows(entries)}</div>`,
-            POPUP_TYPE.TEXT,
-            '',
-            { wide: true, large: true, okButton: 'Close' }
-        );
+        const hasInteractiveDom = typeof document !== 'undefined' && typeof document.createElement === 'function';
+        if (hasInteractiveDom) {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'char-saver-decision-log-popup';
+            wrapper.innerHTML = `<h2>Decision Log</h2>`
+                + buildDecisionLogToolbarHtml(true)
+                + `<div class="char-saver-decision-log-list">${renderDecisionLogRows(entries)}</div>`;
+            wireDecisionLogContainer(wrapper, { win: null });
+            callGenericPopup(wrapper, POPUP_TYPE.TEXT, '', { wide: true, large: true, okButton: 'Close' });
+        } else {
+            callGenericPopup(
+                `<div class="char-saver-decision-log-popup"><h2>Decision Log</h2>${renderDecisionLogRows(entries)}</div>`,
+                POPUP_TYPE.TEXT,
+                '',
+                { wide: true, large: true, okButton: 'Close' }
+            );
+        }
         return null;
     }
-    const clearButton = win.document.getElementById?.('char-saver-clear-decision-log');
-    if (clearButton) {
-        clearButton.addEventListener('click', () => {
-            clearDecisionLog();
-            win.document.open();
-            win.document.write(buildDecisionLogDocument(getDecisionLog()));
-            win.document.close();
-        });
-    }
+    wireDecisionLogContainer(win.document, { win });
     return win;
+}
+
+function defaultAutoLorebookName() {
+    const characterName = name2 || 'Chat';
+    const now = new Date();
+    const dateStr = now.toISOString().slice(0, 10);
+    const timeStr = now.toTimeString().slice(0, 5); // HH:MM
+    return sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
+}
+
+async function promptForLorebookChoice(suggestedName) {
+    const hasInteractiveDom = typeof document !== 'undefined'
+        && typeof document.createElement === 'function'
+        && typeof document.querySelector === 'function';
+    if (!hasInteractiveDom || !world_names.length) {
+        const confirm = await callGenericPopup(
+            'No lorebook is set for this chat/character. Would you like to create one to save the character?',
+            POPUP_TYPE.CONFIRM,
+            '',
+            { okButton: 'Create Lorebook' }
+        );
+        return confirm ? { action: 'create', name: suggestedName } : { action: 'decline' };
+    }
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'char-saver-lorebook-picker';
+    const optionsHtml = world_names
+        .map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+        .join('');
+    wrapper.innerHTML = `<p>No lorebook is set for this chat/character yet. Choose an existing lorebook or create a new one:</p>`
+        + `<label for="char_saver_popup_existing_lorebook">Use existing lorebook</label>`
+        + `<select id="char_saver_popup_existing_lorebook" class="text_pole">`
+        + `<option value="">— Create a new lorebook below —</option>${optionsHtml}</select>`
+        + `<label for="char_saver_popup_new_lorebook">New lorebook name</label>`
+        + `<input id="char_saver_popup_new_lorebook" class="text_pole" type="text" value="${escapeHtml(suggestedName || '')}" spellcheck="false">`;
+    const confirm = await callGenericPopup(
+        wrapper,
+        POPUP_TYPE.CONFIRM,
+        '',
+        { okButton: 'Use / Create', cancelButton: 'Skip for this chat' }
+    );
+    if (!confirm) return { action: 'decline' };
+    const existingSelect = wrapper.querySelector('#char_saver_popup_existing_lorebook');
+    const chosenExisting = String(existingSelect?.value || '').trim();
+    if (chosenExisting && world_names.includes(chosenExisting)) {
+        return { action: 'select', name: chosenExisting };
+    }
+    const newNameInput = wrapper.querySelector('#char_saver_popup_new_lorebook');
+    const customName = sanitizeWorldName(newNameInput?.value || suggestedName);
+    return { action: 'create', name: customName || suggestedName };
 }
 
 /**
@@ -2766,24 +3436,20 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
     }
 
     const selection = createLorebookSelectionContext();
+    const suggestedName = defaultAutoLorebookName();
 
-    // No lorebook configured - ask user if they want to create one
+    // No lorebook configured - ask user whether to pick or create one
     console.log(`[${MODULE_NAME}] No lorebook configured. Asking user...`);
 
-    const confirm = await callGenericPopup(
-        'No lorebook is set for this chat/character. Would you like to create one to save the character?',
-        POPUP_TYPE.CONFIRM,
-        '',
-        { okButton: 'Create Lorebook' }
-    );
+    const choice = await promptForLorebookChoice(suggestedName);
 
     if (!processing.canProcess() || !selection.isCurrent()) return null;
 
-    if (!confirm) {
+    if (!choice || choice.action === 'decline') {
         declineLorebookAsk();
-        if (typeof toastr !== 'undefined') {
+        if (typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
             toastr.info(
-                'No lorebook set. Character blocks stay in the messages; select a lorebook in the extension settings to enable saving.',
+                'No lorebook set. Character blocks stay in the messages; select a lorebook in the extension settings or click "Ask again" to enable saving.',
                 MODULE_NAME,
                 { timeOut: 8000, preventDuplicates: true }
             );
@@ -2791,13 +3457,12 @@ async function getOrCreateWorldInfoName(processing = createProcessingContext()) 
         return null;
     }
 
-    // Generate a name for the new lorebook using the character name
-    const characterName = name2 || 'Chat';
-    // Format: YYYY-MM-DD HH:MM (example: 2026-06-02 14:30)
-    const now = new Date();
-    const dateStr = now.toISOString().slice(0, 10);
-    const timeStr = now.toTimeString().slice(0, 5); // HH:MM
-    const baseName = sanitizeWorldName(`${characterName} Chat Lorebook ${dateStr} ${timeStr}`);
+    if (choice.action === 'select' && choice.name && world_names.includes(choice.name)) {
+        setConfiguredLorebookName(choice.name);
+        return choice.name;
+    }
+
+    const baseName = sanitizeWorldName(choice.name || suggestedName);
     if (!baseName) {
         console.error(`[${MODULE_NAME}] Could not build a valid lorebook name`);
         return null;
@@ -3076,6 +3741,7 @@ async function createLorebookEntry(worldName, characterName, description, proces
                 characterName,
                 comment: newEntry.comment,
                 preview: previewText(description),
+                content: String(description || ''),
                 disabled: !!newEntry.disable,
             });
 
@@ -3259,6 +3925,7 @@ async function createOrUpdateLegacyLorebookEntry(worldName, characterName, updat
         characterName,
         comment: saved.comment,
         preview: previewText(updateContent),
+        content: String(updateContent || ''),
         disabled: !active,
     });
 
@@ -3294,9 +3961,19 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
             prepared,
             processing
         );
-        if (review.retryable) return { processed: false, saved: false };
-        if (!review.confirmed) return { processed: true, saved: false };
+        if (review.retryable) return { processed: false, saved: false, reason: review.error || 'review failed' };
+        if (!review.confirmed) {
+            return {
+                processed: true,
+                saved: false,
+                rejected: true,
+                acceptedCount: 0,
+                totalCount: prepared.candidates.length,
+            };
+        }
         const finalContent = review.content;
+        const acceptedCount = Array.isArray(review.acceptedIds) ? review.acceptedIds.length : prepared.candidates.length;
+        const totalCount = prepared.candidates.length;
 
         const committed = await queueWorldWrite(worldName, async () => {
             try {
@@ -3410,11 +4087,12 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
                 characterName,
                 comment: committed.retryDuplicate.comment,
                 preview: previewText(finalContent),
+                content: String(finalContent || ''),
                 disabled: !active,
             });
-            return { processed: true, saved: active, content: finalContent };
+            return { processed: true, saved: active, content: finalContent, acceptedCount, totalCount };
         }
-        if (committed.duplicate) return { processed: true, saved: false, content: finalContent };
+        if (committed.duplicate) return { processed: true, saved: false, duplicate: true, content: finalContent, acceptedCount, totalCount };
         if (committed.saved) {
             recordRecentEntry({
                 worldName,
@@ -3423,9 +4101,10 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
                 characterName,
                 comment: committed.comment,
                 preview: previewText(finalContent),
+                content: String(finalContent || ''),
                 disabled: committed.disabled,
             });
-            return { processed: true, saved: true, content: finalContent };
+            return { processed: true, saved: true, content: finalContent, acceptedCount, totalCount };
         }
         return { processed: false, saved: false };
     }
@@ -3453,7 +4132,7 @@ async function processUpdateEntry(worldName, characterName, updateContent, proce
     }
     if (!prepared.candidates.length) {
         console.log(`[${MODULE_NAME}] Dropping contract update for '${characterName}': no valid fields remain`);
-        return { processed: true, saved: false };
+        return { processed: true, saved: false, rejected: true, acceptedCount: 0, totalCount: 0 };
     }
     return saveContractUpdate(worldName, characterName, prepared, processing, storyContext);
 }
@@ -3519,6 +4198,13 @@ async function processDecision(worldName, characterName, saved, updateContent, p
         if (!decision.confirmed) {
             if (decision.retryable) return { processed: false, active: false };
             setRetryableUpdate(worldName, saved.uid, false);
+            if (typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
+                toastr.info(
+                    `Decision model rejected update for ${characterName} (kept deactivated in History).`,
+                    MODULE_NAME,
+                    { timeOut: 7000, preventDuplicates: true }
+                );
+            }
             return { processed: true, active: false };
         }
 
@@ -3854,6 +4540,7 @@ async function processMessage(messageId, processing = createProcessingContext(),
         console.log(`[${MODULE_NAME}] Found ${characterBlocks.length} character introduction(s)`);
 
         const createdCharacters = [];
+        const failedCharacters = [];
         const cleanups = [];
         const creationCleanups = new Map();
         let failedBlocks = 0;
@@ -3924,6 +4611,7 @@ async function processMessage(messageId, processing = createProcessingContext(),
                 creationCleanups.set(characterIndex, cleanup);
             } else {
                 failedBlocks++;
+                failedCharacters.push(characterData?.name || 'unknown');
             }
         }
 
@@ -3959,13 +4647,16 @@ async function processMessage(messageId, processing = createProcessingContext(),
 
         // Failed saves leave their blocks in the message for a later retry;
         // make that visible instead of failing silently.
-        if (failedBlocks > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+        if (failedBlocks > 0 && processing.canProcess() && typeof toastr !== 'undefined' && typeof toastr.warning === 'function') {
+            const detail = failedCharacters.length ? ` (${failedCharacters.join(', ')})` : '';
             toastr.warning(
-                `Could not save ${failedBlocks} character block(s); they remain in the message.`,
+                `Could not save ${failedBlocks} character block(s)${detail}; they remain in the message.`,
                 `${MODULE_NAME}`,
                 { timeOut: 6000, preventDuplicates: true }
             );
         }
+        refreshStatusUi();
+        decorateChatBlocks();
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing message:`, error);
     }
@@ -4072,6 +4763,8 @@ async function processUpdates(messageId, processing = createProcessingContext(),
         console.log(`[${MODULE_NAME}] Found ${updateBlocks.length} character progression update(s)`);
 
         const updatedCharacters = [];
+        const rejectedCharacters = [];
+        const failedUpdateNames = [];
         const cleanups = [];
         let failedCount = 0;
 
@@ -4081,6 +4774,7 @@ async function processUpdates(messageId, processing = createProcessingContext(),
             const parts = splitUpdateBlock(block);
             if (parts.length === 0) {
                 failedCount++;
+                failedUpdateNames.push('malformed block');
                 continue;
             }
             const remainingParts = [];
@@ -4098,6 +4792,7 @@ async function processUpdates(messageId, processing = createProcessingContext(),
                         // for the rerun instead of saving it as a standalone update.
                         remainingParts.push(part);
                         blockFailures++;
+                        failedUpdateNames.push(updateData.name);
                         continue;
                     }
                     if (!candidates.every(entry => sameReplyPlan.cleaned.has(entry.id))) {
@@ -4121,11 +4816,23 @@ async function processUpdates(messageId, processing = createProcessingContext(),
                     : { processed: false, saved: false };
 
                 if (result.processed) {
-                    if (result.saved) updatedCharacters.push(updateData.name);
+                    if (result.saved) {
+                        const filtered = Number.isInteger(result.acceptedCount)
+                            && Number.isInteger(result.totalCount)
+                            && result.acceptedCount < result.totalCount;
+                        updatedCharacters.push(
+                            filtered
+                                ? `${updateData.name} (${result.acceptedCount}/${result.totalCount} facts)`
+                                : updateData.name
+                        );
+                    } else if (result.rejected) {
+                        rejectedCharacters.push(updateData.name);
+                    }
                     processedParts++;
                 } else {
                     remainingParts.push(part);
                     blockFailures++;
+                    failedUpdateNames.push(updateData?.name || 'unknown');
                 }
             }
             if (processedParts > 0) {
@@ -4154,7 +4861,7 @@ async function processUpdates(messageId, processing = createProcessingContext(),
 
             if (updatedCharacters.length > 0) {
                 const names = updatedCharacters.join(', ');
-                if (typeof toastr !== 'undefined') {
+                if (typeof toastr !== 'undefined' && typeof toastr.success === 'function') {
                     toastr.success(
                         `Updated lorebook entries for: ${names}`,
                         `${MODULE_NAME}`,
@@ -4166,16 +4873,27 @@ async function processUpdates(messageId, processing = createProcessingContext(),
                 // Trigger UI refresh after all updates are done
                 updateWorldInfoList();
             }
+
+            if (rejectedCharacters.length > 0 && typeof toastr !== 'undefined' && typeof toastr.info === 'function') {
+                toastr.info(
+                    `No new lasting facts accepted for: ${rejectedCharacters.join(', ')}. Update block removed.`,
+                    MODULE_NAME,
+                    { timeOut: 7000, preventDuplicates: true }
+                );
+            }
         }
 
         // Failed processing leaves the affected blocks for a later retry.
-        if (failedCount > 0 && processing.canProcess() && typeof toastr !== 'undefined') {
+        if (failedCount > 0 && processing.canProcess() && typeof toastr !== 'undefined' && typeof toastr.warning === 'function') {
+            const detail = failedUpdateNames.length ? ` (${failedUpdateNames.join(', ')})` : '';
             toastr.warning(
-                `Could not fully process ${failedCount} update block(s); they remain in the message.`,
+                `Could not fully process ${failedCount} update block(s)${detail}; they remain in the message. Check the Decision log or retry.`,
                 `${MODULE_NAME}`,
                 { timeOut: 6000, preventDuplicates: true }
             );
         }
+        refreshStatusUi();
+        decorateChatBlocks();
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error processing updates:`, error);
     }
@@ -4328,6 +5046,8 @@ async function retryOpenBlocks() {
             toastr.success('Retry finished; no open Character Saver blocks remain.', MODULE_NAME);
         }
     }
+    refreshStatusUi();
+    decorateChatBlocks();
     return { attempted, remaining, cancelled: stopped };
 }
 
@@ -4402,5 +5122,16 @@ if (typeof globalThis !== 'undefined') {
         buildDecisionLogDocument,
         openDecisionLogWindow,
         activateUpdateEntry,
+        validatePlacementSettings,
+        refreshPlacementControls,
+        refreshStatusUi,
+        resetLorebookDecline,
+        buildPromptTemplate,
+        copyPromptTemplate,
+        decorateChatBlocks,
+        filterRecentEntries,
+        filterDecisionLogEntries,
+        getRecentEntryReasonInfo,
+        decisionSummaryText,
     };
 }
