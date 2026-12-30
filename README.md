@@ -106,7 +106,7 @@ By default, new content is appended to an existing "Update for [Name]" entry, or
 
 Enable **Save each update as a separate entry** under **Extensions → Character Saver → Character Updates** to create "Update [Name] #1", "Update [Name] #2", etc. Each update block becomes its own entry. Numbers increase independently for each exact character name in each lorebook.
 
-While the decision model is enabled, separate numbered entries are mandatory and the mode checkbox is locked. Reviewed updates always use numbered entries, even when the saved preference is append mode; the append preference applies again after the decision model is disabled.
+While the decision model is enabled, separate numbered entries are mandatory and the mode checkbox is locked. Reviewed updates always use numbered entries, even when the saved preference is append mode. For legacy updates the append preference applies again after the decision model is disabled; structured contract updates remain numbered as described below.
 
 The last number is saved in the extension settings, so deleting entries does not reuse their numbers. Existing numbered entries are also checked when choosing the next number. Keep these settings when moving installations to preserve deleted entries' number history; lorebook renames are treated as a new counter scope.
 
@@ -116,9 +116,20 @@ New numbered entries use `Update [Name] #Number`. Existing `Update #Number for [
 
 The outer delimiters determine whether content creates a `Character: [Name]` entry or an update. An `<npc_update>` tag inside the character introduction delimiters still creates a character entry; there is no fallback from failed updates to character creation. Keep introduction and update delimiters distinct.
 
+## NPC Update Contract
+
+Structured update elements with top-level `- Attribute=` lines are checked against the supplied `NPC_intro_switch` and `NPC_evolve_switch` contracts before anything is written to the lorebook. Legacy prose and name formats continue through the existing pipeline unchanged.
+
+- The only permitted characterization attributes are `Age`, `Apparent age`, `Role`, `head`, `body`, `attire`, `Behaviour`, `Speech`, `Color`, `Background`, `Relationships`, `Goals`, `Beliefs`, `Preferences`, `Dislikes`, `Intimacy`, `Skills`, and `Trait`. `name` and `timestamp` are envelope metadata; other XML attributes are removed. Timestamps use `YYYY-MM-DDTHH:mm`. The model does not verify the current in-story time.
+- Unknown attributes, malformed relationship properties, non-numeric ages, roles over three words, and colors not matching `#RRGGBB` are removed locally. Exact duplicate facts are removed; relationship property names compare case-insensitively. Conflicting values for the same fact identity, malformed envelopes, invalid XML comments, and unsupported body markup stay in the message for correction. If no valid fields remain, the block is removed without creating an entry.
+- The configured decision connection is mandatory for structured contract updates, even when the legacy **Review updates with a decision model** toggle is off. Chat Completions returns strict JSON with accepted fact IDs; Decisions/System One uses one `noul` question per fact. Missing, malformed, ambiguous, timed-out, or cancelled answers save nothing and keep the block for retry.
+- Semantic review receives the character stem, timestamp and proposed facts. The surrounding reply is excluded from requests and new decision log entries. It accepts only new or changed, lasting characterization facts and applies the special `Behaviour`, `Intimacy`, change-tracking, and Relationship rules. Rejected fields are never written, including to deactivated entries. The stem is revalidated before commit; a concurrent change triggers a fresh review. Stems over the hardcoded `MAX_STEM_PROMPT_CHARS` limit (400000 in `index.js`, not a provider or UI setting) stay retryable rather than risking a novelty decision on silently truncated facts; the full stem remains in the decision log. Shorten the stem, then use **Retry open blocks**.
+- Only accepted facts are saved as separate numbered entries, because every contract update is semantically reviewed. The legacy append/numbered preference is unchanged for legacy updates. Duplicate checks run on the canonical final content. If every candidate is accepted and no local filtering was necessary, the original XML is preserved.
+- A contract update for an NPC introduced in the same reply is reviewed and merged into that NPC's creation instead of creating an update entry or advancing an update counter. Existing values for the same attribute or counterpart/property are replaced; other creation and relationship facts are retained. A failed review or creation save keeps the source blocks and never falls back to a standalone update. Creation and dependent update cleanups form atomic dependency components: an edited or ambiguous member keeps its whole component for rerun without blocking unrelated creations. Contract reviews also compare the message content with the plan version and abort on regeneration; the rerun builds a fresh plan instead of applying stale source identities.
+
 ## NPC XML Tags
 
-An update delimiter block may contain several complete sibling `<npc_update>` (or `<npc>`) elements, including self-closing tags. Each element is saved for its own character, using the selected append or numbered-entry mode. Keep only whitespace between sibling elements. Ambiguous or malformed groups remain in the message; if an individual save or decision fails, only the unsaved elements remain for retry. Standalone tags still require the configured outer delimiters.
+An update delimiter block may contain several complete sibling `<npc_update>` (or `<npc>`) elements, including self-closing tags. Each legacy element is saved for its own character using the selected append or numbered-entry mode; structured contract elements always use numbered entries. Keep only whitespace between sibling elements. Ambiguous or malformed groups remain in the message; if an individual save or decision fails, only the unsaved elements remain for retry. Standalone tags still require the configured outer delimiters.
 
 Names may also be supplied through the `name` attribute of an `npc` or
 `npc_update` tag. The existing comment delimiters are still required and determine
@@ -135,8 +146,9 @@ new character end -->
 
 ```xml
 <!-- update character start
-<npc_update timestamp="2026-09-24" name="María O'Connell" location="Harbor">
-Promoted to admiral.
+<npc_update name="María O'Connell" timestamp="2026-09-24T14:30">
+- Role= admiral
+- Trait= Strategically minded
 </npc_update>
 update character end -->
 ```
@@ -147,9 +159,12 @@ tag and attribute names are supported. A nonempty `name` attribute takes priorit
 over any Name line or bolded name in the block; otherwise the existing name
 formats are tried.
 
-The complete content inside the delimiters is retained for XML blocks, including
-opening and closing tags, attributes, and internal formatting. Only the surrounding
-delimiters and outer whitespace are removed. Existing updates are appended as before.
+For legacy XML blocks, the complete content inside the delimiters is retained,
+including opening and closing tags, attributes, and internal formatting. Only the
+surrounding delimiters and outer whitespace are removed. Structured contract blocks
+are the exception described above: invalid fields and extra envelope attributes are
+removed, and partially accepted blocks are rebuilt from accepted facts only. Existing
+updates are appended as before.
 
 Each new character is also appended to the chat lorebook entry **All NPC**, which
 is created automatically if missing. New entries use Constant activation with
@@ -193,10 +208,12 @@ Regression tests can be run with `node --test test/*.test.mjs`.
 1. When the AI generates a message with character progression/updates
 2. The extension detects the `<!-- update character start` ... `update character end -->` delimiters
 3. Extracts the character name and update content
-4. Appends to "Update for [Name]" or creates "Update [Name] #Number", depending on the selected mode; decision-reviewed updates always get their own numbered entry and use the same name-derived keywords as the character entry
+4. Legacy updates append to "Update for [Name]" or create "Update [Name] #Number" according to the selected mode; every decision-reviewed update, including contract updates, gets its own numbered entry and uses the same name-derived keywords as the character entry
 5. Removes successfully processed update blocks from the latest message content without overwriting newer edits or regenerations; retryable errors keep the affected blocks
 
 A changed regeneration event during processing queues a rerun with the latest content and the same processing context; pause/unpause does not revive cancelled work. Groups of text-identical blocks with mixed outcomes remain intact until every occurrence has been processed, preventing cleanup from removing the wrong occurrence.
+
+Source guards also cover the actual `saveWorldInfo` await. If a relevant creation or update source changes during that save, `rollbackWorldWrite` freshly reloads the lorebook and rolls back only when the fresh data exactly matches the extension's own completed write. Concurrent or manual lorebook edits prevent rollback instead of being overwritten. A rolled-back contract write does not advance its update counter or Recent Entries, and the edited source remains for a fresh rerun. The guards read the captured source chat, so a chat switch alone lets an in-flight save finish without rollback or message cleanup, while a simultaneous source edit still triggers rollback.
 
 ## Settings
 
@@ -205,6 +222,7 @@ The extension settings can be found in **Extensions → Character Saver**. The p
 Always visible at the top:
 
 - **Pause for this chat**: Stops new and pending message processing in the current chat (default: off). The setting is saved per chat and restored when switching chats or reloading. Unsaved delimiter blocks remain in the messages; a save already in progress may finish, and only its successfully saved blocks are removed. A lorebook creation already in progress may finish too: the book stays selected in the same chat, while entry processing remains cancelled. Unpausing allows future messages to be processed and does not automatically replay skipped messages or restart cancelled work.
+- **Retry open blocks** (button): Reprocesses waiting delimiter blocks in the current chat, oldest first, through the same handler as `MESSAGE_RECEIVED`. A click during active processing queues one rerun; pause or a chat switch stops the manual loop. It does not bypass decision, duplicate, save, or cleanup checks. After fixing a connection error or shortening an overlong stem, click it again
 - **History** (button): Opens the last captured character/update entries (newest first, up to 50) in a standalone window. Each entry can be deactivated/activated (kill switch) or deleted directly in its lorebook. Manual actions clear the retry state and cannot be overridden by a pending decision response. If the popup blocker prevents the window, the list is shown as a large in-app popup instead
 - **Decision log** (button): Opens a standalone window with the decision log (up to 50 entries, newest first): every decision request with timestamp, character, mode/endpoint, the sent stem + update (expandable), the raw answer, the noul value, errors, and whether the model confirmed the update (CONFIRMED / NOT CONFIRMED). A confirmation can still be followed by a failed activation, in which case the block remains for retry. Includes a "Clear log" button. Test-button calls are logged as kind `test`
 
@@ -226,7 +244,7 @@ Always visible at the top:
 
 **Character Updates** section:
 
-- **Save each update as a separate entry**: Creates numbered entries instead of appending (default: off). Required and locked while the decision model is enabled; reviewed updates always use numbered entries
+- **Save each update as a separate entry**: Creates numbered entries instead of appending for legacy updates (default: off). Required and locked while the decision model is enabled; all reviewed updates, including structured contract updates, always use numbered entries
 - **Start delimiter**: Marks the beginning of a character update (default: `<!-- update character start`)
 - **End delimiter**: Marks the end of a character update (default: `update character end -->`)
 - **Lorebook order**: Sets `order` for newly created update entries (default: 100). Appending to an existing update entry preserves its current order.
@@ -242,7 +260,7 @@ Always visible at the top:
   - **Base URL**: API root, e.g. `https://openrouter.ai/api/v1` or `https://api.nano-gpt.com/api/v1`. A URL ending in `/systemone` or `/decisions` is used as that endpoint directly (auto mode).
   - **Model**: e.g. `jev-latest`
   - **API key**: sent as `Authorization: Bearer …`
-- **API mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The questions sent are two atomic `noul`s ("on_character / adds_new_information, each with criteria true/false") with the character stem + proposed update as `state` (object for `systemone`, labeled string for `decisions`); the update is confirmed only if every answer's `noul` probability reaches the threshold. The stem is capped at 4000 chars in the prompt (full stem stays in the decision log)
+- **API mode**: How the decision model is called (default: auto). `chat` posts OpenAI-style messages to `{base-url}/chat/completions` and only an explicit `YES` answer confirms. `decisions` / `systemone` call the provider's typed-questions API directly at `{base-url}/decisions` or `{base-url}/systemone` — this is how decision models on OpenRouter (`POST /api/v1/systemone`) or NanoGPT are reached, because a chat-completions call would get `/chat/completions` appended and fail with 404. `auto` detects a base URL already ending in `/decisions` or `/systemone`. The questions sent are two atomic `noul`s ("on_character / adds_new_information, each with criteria true/false") with the character stem + proposed update as `state` (object for `systemone`, labeled string for `decisions`); the update is confirmed only if every answer's `noul` probability reaches the threshold. The stem is capped at 400000 chars in the prompt (full stem stays in the decision log)
 - **Activation threshold (noul)**: Minimum `noul` probability (0..1) per question to confirm an update as relevant — every question must reach it (default: 0.5; calibrate on your own data via the decision log, which also shows the per-question values)
 - **Max tokens**: Maximum tokens for chat-mode decision requests (default: 512)
 - **Request timeout (seconds)**: Aborts a pending decision request after this many seconds (default: 30, range 5–300). A timed-out block stays in the message for retry and its deactivated entry is reused

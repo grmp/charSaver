@@ -46,11 +46,36 @@ function setup(customSettings = {}, initialWorlds = {}) {
             (context.__fetchCalls ||= []).push({ url, options });
             const responder = context.__fetchResponder;
             if (responder) return responder(url, options);
+            const body = JSON.parse(options.body);
             if (String(url).endsWith('/chat/completions')) {
+                const contractChat = body.messages?.[0]?.content?.startsWith('NPC update contract filter.');
+                let answer = context.__decisionAnswer;
+                if (contractChat) {
+                    const prompt = body.messages[1].content;
+                    const marker = 'Candidates (JSON):\n';
+                    const start = prompt.indexOf(marker) + marker.length;
+                    const end = prompt.indexOf('\n\nReturn only JSON', start);
+                    const candidates = JSON.parse(prompt.slice(start, end));
+                    const all = JSON.stringify({ accepted: candidates.map(candidate => candidate.id) });
+                    if (answer === undefined || answer === 'YES') answer = all;
+                    if (answer === 'NO') answer = JSON.stringify({ accepted: [] });
+                }
                 return {
                     ok: true,
                     status: 200,
-                    json: async () => ({ choices: [{ message: { content: context.__decisionAnswer ?? 'NO' } }] }),
+                    json: async () => ({ choices: [{ message: { content: answer ?? 'NO' } }] }),
+                };
+            }
+            const contractIds = Object.keys(body.questions || {}).filter(key => key.startsWith('candidate_'));
+            if (contractIds.length) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ answers: Object.fromEntries(contractIds.map(id => [id, {
+                        noul: context.__contractNouls?.[id]
+                            ?? (context.__decisionAnswer === 'NO' ? 0.1 : context.__noul ?? 0.9),
+                        type: 'noul',
+                    }])) }),
                 };
             }
             return {
@@ -117,6 +142,8 @@ function wrap(content, update = false) {
     const kind = update ? 'update' : 'new';
     return `<!-- ${kind} character start\n${content}\n${kind} character end -->`;
 }
+
+const testDecisionConnection = { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' };
 
 for (const update of [false, true]) {
     const kind = update ? 'update' : 'character';
@@ -229,7 +256,7 @@ test('activation keys are the full name plus every sensible name part', () => {
 });
 
 test('character and update entries activate on all name parts', async () => {
-    const { api, context, world } = setup();
+    const { api, context, world } = setup({ decisionConnection: testDecisionConnection });
     const name = "Kira 'Kiki' Brandt";
     context.chat.push({ mes: wrap(`<npc name="${name}">Description.</npc>`) });
     await api.processMessage(0);
@@ -239,7 +266,7 @@ test('character and update entries activate on all name parts', async () => {
     const update = `<npc_update name="${name}" timestamp="2025-07-15T07:20">\n- Relationships=\n  - Nick= role=wildcard contestant; trust=tentative\n</npc_update>`;
     context.chat.push({ mes: wrap(update, true) });
     await api.processUpdates(1);
-    const updateEntry = Object.values(world.entries).find(e => e.comment === `Update for ${name}`);
+    const updateEntry = Object.values(world.entries).find(e => e.comment === `Update ${name} #1`);
     assert.deepEqual(updateEntry.key, [name, 'Kira', 'Kiki', 'Brandt']);
     assert.equal(context.chat[0].mes, '');
     assert.equal(context.chat[1].mes, '');
@@ -611,10 +638,10 @@ for (const failure of ['load missing', 'load throws', 'save throws']) {
 for (const update of [false, true]) {
     for (const opener of ['', '<!-- ', '<!--\n  ']) {
         test(`closing marker: update=${update}, opener=${JSON.stringify(opener)}`, async () => {
-            const env = setup({ separateUpdateEntries: true });
+            const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
             const kind = update ? 'update' : 'new';
             const tag = update ? 'npc_update' : 'npc';
-            const content = `<${tag} name="Solene" timestamp="2024-07-08T12:19">\n<!-- Keep this comment. -->\n- Status update= Bound to Nick's voice-anchor.\n</${tag}>`;
+            const content = `<${tag} name="Solene" timestamp="2024-07-08T12:19">\n<!-- Keep this comment. -->\n- Behaviour= Bound to Nick's voice-anchor.\n</${tag}>`;
             const block = `<!-- ${kind} character start\n${content}\n${opener}${kind} character end -->`;
             const parse = update ? env.api.parseUpdateBlock : env.api.parseCharacterBlock;
             const parsed = parse(block);
@@ -622,7 +649,8 @@ for (const update of [false, true]) {
             env.context.chat.push({ mes: `Before\n${block}\nAfter` });
             await (update ? env.api.processUpdates(0) : env.api.processMessage(0));
             const entry = Object.values(env.world.entries).find(e => e.key?.[0] === 'Solene');
-            assert.equal(entry.content, content);
+            const expectedContent = update ? content.replace('<!-- Keep this comment. -->\n', '') : content;
+            assert.equal(entry.content, expectedContent);
             assert.equal(env.context.chat[0].mes, 'BeforeAfter');
         });
     }
@@ -652,16 +680,16 @@ test('custom non-comment delimiters preserve trailing comment openers and inner 
 
 for (const separateUpdateEntries of [false, true]) {
     test(`multiple NPC updates in one wrapper, separate=${separateUpdateEntries}`, async () => {
-        const env = setup({ separateUpdateEntries });
+        const env = setup({ separateUpdateEntries, decisionConnection: testDecisionConnection });
         const names = ['Stella', 'Tamsin', 'Seraphine', 'Pip', 'Solene', 'Liora', 'Liris'];
-        const parts = names.map((name, i) => `<npc_update name="${name}" timestamp="2024-07-08T12:29">\n- Status= Assigned task ${i}.\n  </npc_update>`);
+        const parts = names.map((name, i) => `<npc_update name="${name}" timestamp="2024-07-08T12:29">\n- Trait= Persistent trait ${i}.\n  </npc_update>`);
         env.context.chat.push({ mes: `Before\n${wrap(parts.join('\n  '), true)}\nAfter` });
         await env.api.processUpdates(0);
         const entries = Object.values(env.world.entries);
         assert.equal(entries.length, 7);
         assert.deepEqual(entries.map(e => e.key[0]), names);
         assert.deepEqual(entries.map(e => e.content), parts);
-        assert.deepEqual(entries.map(e => e.comment), names.map(name => separateUpdateEntries ? `Update ${name} #1` : `Update for ${name}`));
+        assert.deepEqual(entries.map(e => e.comment), names.map(name => `Update ${name} #1`));
         assert.equal(env.context.chat[0].mes, 'BeforeAfter');
     });
 }
@@ -1460,7 +1488,7 @@ test('word-identical update is stored only once and does not advance counters (s
 
 // --- Decision model via connection profile ----------------------------------
 
-const decisionConn = { baseUrl: 'https://openrouter.ai/api/v1', model: 'jev-latest', apiKey: 'sk-test-key' };
+const decisionConn = testDecisionConnection;
 
 test('decision model YES activates the update entry; prompt contains stem and update', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: decisionConn }, { Test: { entries: {
@@ -2333,14 +2361,14 @@ test('confirmation requires every noul question to reach the threshold (AND); re
 
 test('long stems are capped in the sent prompt but logged in full', async () => {
     const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
-    const longStem = 'x'.repeat(10000);
+    const longStem = 'discarded prefix' + 'x'.repeat(400_000);
     const confirmed = await env.api.askDecisionModel('Alice', longStem, 'Learns to fly.');
     assert.equal(confirmed, true);
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
     assert.match(body.state.existing_stem, /earlier entries truncated/);
-    assert.ok(body.state.existing_stem.length < 10000);
+    assert.equal(body.state.existing_stem, '\n[... earlier entries truncated ...]\n' + 'x'.repeat(400_000));
     const log = env.context.extension_settings.characterSaver.decisionLog;
-    assert.equal(log[0].stem.length, 10000);
+    assert.equal(log[0].stem, longStem);
 
     // short stems pass through unchanged
     const env2 = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
@@ -2865,4 +2893,1174 @@ test('the decision-log fallback popup reuses the rendered rows', async () => {
     assert.ok(popup.includes('Decision Log'));
     assert.ok(popup.includes('CONFIRMED'));
     assert.ok(!popup.includes('<!DOCTYPE'), 'the fallback shows rows, not the whole window document');
+});
+
+// --- NPC intro/evolve contract ---------------------------------------------
+
+function contractXml(body, attributes = 'name="Alice" timestamp="2025-01-02T03:04"') {
+    return `<npc_update ${attributes}>\n${body}\n</npc_update>`;
+}
+
+function chatJsonResponse(content) {
+    return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content } }] }),
+    };
+}
+
+function candidateIdsFromChatOptions(options) {
+    const body = JSON.parse(options.body);
+    const prompt = body.messages[1].content;
+    const marker = 'Candidates (JSON):\n';
+    const start = prompt.indexOf(marker) + marker.length;
+    const end = prompt.indexOf('\n\nReturn only JSON', start);
+    return JSON.parse(prompt.slice(start, end)).map(candidate => candidate.id);
+}
+
+function acceptedAllChatResponse(options) {
+    return chatJsonResponse(JSON.stringify({ accepted: candidateIdsFromChatOptions(options) }));
+}
+
+test('contract parser removes unknown attributes, extra XML attributes and invalid formats', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml([
+        '- Age= 34',
+        '- Apparent age= early thirties',
+        '- Role= captain of the guard',
+        '- head= Short black hair',
+        '- Color= #12aBcF',
+        '- Color= #xyz',
+        '- Status= Promoted',
+        '- Trait= Patient',
+    ].join('\n'), 'name="Alice" timestamp="2025-01-02T03:04" location="Harbor" color="#fff"'));
+    assert.equal(prepared.contract, true);
+    assert.equal(prepared.retryable, false);
+    assert.deepEqual(Array.from(prepared.candidates, candidate => candidate.attribute),
+        ['Age', 'head', 'Color', 'Trait']);
+    assert.match(prepared.content, /- Age= 34/);
+    assert.match(prepared.content, /- head= Short black hair/);
+    assert.match(prepared.content, /- Color= #12aBcF/);
+    assert.match(prepared.content, /- Trait= Patient/);
+    assert.doesNotMatch(prepared.content, /location=|color=#fff|early thirties|captain of the guard|#xyz|Status/);
+    const subset = env.api.buildContractContent(prepared, ['candidate_0', 'candidate_3']);
+    assert.match(subset, /- Age= 34/);
+    assert.match(subset, /- Trait= Patient/);
+    assert.doesNotMatch(subset, /- head=|- Color=/);
+});
+
+test('contract parser filters relationship properties independently and rejects malformed envelopes', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml([
+        '- Relationships=',
+        '  - Bob= role=friend; trust=high; =bad; role=too many words here',
+        '  - not a relationship line',
+        '  - Carol= role=sister; affection=',
+    ].join('\n')));
+    assert.equal(prepared.candidates.length, 3);
+    assert.match(prepared.content, /Bob= role=friend; trust=high/);
+    assert.match(prepared.content, /Carol= role=sister/);
+    assert.doesNotMatch(prepared.content, /=bad|too many words|not a relationship|affection/);
+
+    assert.equal(env.api.prepareContractUpdate('<npc_update name="Alice">Legacy prose.</npc_update>').contract, false);
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Trait= Calm', 'name="Alice"')).retryable, true);
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Trait= Calm', 'name="Alice" timestamp="yesterday"')).retryable, true);
+    assert.equal(env.api.prepareContractUpdate('<npc name="Alice" timestamp="2025-01-02T03:04">\n- Trait= Calm\n</npc>').retryable, true);
+});
+
+test('an update with no structurally valid fields is finally rejected without a write or LLM call', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const original = wrap(contractXml('- Status= Promoted\n- Role= too many words here'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a valid contract update without a decision connection stays retryable and is not saved', async () => {
+    const env = setup();
+    const original = wrap(contractXml('- Trait= Calm'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].retryable, true);
+});
+
+test('chat contract review saves only accepted facts and sends the full stem without the story', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Existing calm stem.', key: ['Alice'] },
+    } } });
+    env.context.__decisionAnswer = JSON.stringify({ accepted: ['candidate_0', 'candidate_2'] });
+    const update = contractXml([
+        '- Behaviour= Habitual patience',
+        '- Intimacy= explicit scene reaction',
+        '- Goals= no longer seeks revenge',
+    ].join('\n'));
+    env.context.chat.push({ mes: `Alice repeatedly practices patience.\n${wrap(update, true)}` });
+    await env.api.processUpdates(0);
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.ok(saved);
+    assert.equal(saved.disable, false);
+    assert.match(saved.content, /- Behaviour= Habitual patience/);
+    assert.match(saved.content, /- Goals= no longer seeks revenge/);
+    assert.doesNotMatch(saved.content, /Intimacy|explicit scene reaction/);
+    assert.equal(env.context.chat[0].mes, 'Alice repeatedly practices patience.');
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.match(body.messages[0].content, /Intimacy never contains sexual acts/);
+    assert.doesNotMatch(body.messages[0].content, /current in-story date and time/);
+    assert.match(body.messages[1].content, /Envelope timestamp: 2025-01-02T03:04/);
+    assert.match(body.messages[1].content, /Existing calm stem\./);
+    assert.doesNotMatch(JSON.stringify(body), /Alice repeatedly practices patience\./);
+    const log = env.context.extension_settings.characterSaver.decisionLog[0];
+    assert.equal(log.kind, 'contract');
+    assert.equal('story' in log, false);
+    assert.equal(log.confirmed, true);
+    assert.doesNotMatch(log.acceptedUpdate, /Intimacy/);
+    assert.doesNotMatch(env.context.extension_settings.characterSaver.recentEntries[0].preview, /Intimacy/);
+});
+
+test('ambiguous chat contract answers and unknown fact IDs never save partial content', async () => {
+    for (const answer of ['Maybe', '{"accepted":["candidate_99"]}', '{"accepted":"candidate_0"}', '{"accepted":["candidate_0"]} trailing']) {
+        const env = setup({ decisionConnection: testDecisionConnection });
+        env.context.__decisionAnswer = answer;
+        const original = wrap(contractXml('- Trait= Calm\n- Goals= Find answers'), true);
+        env.context.chat.push({ mes: original });
+        await env.api.processUpdates(0);
+        assert.equal(Object.keys(env.world.entries).length, 0);
+        assert.equal(env.calls.save, 0);
+        assert.equal(env.context.chat[0].mes, original);
+        assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].retryable, true);
+    }
+});
+
+test('a clear semantic contract rejection removes the block without creating an entry', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = JSON.stringify({ accepted: [] });
+    env.context.chat.push({ mes: wrap(contractXml('- Behaviour= Temporary panic'), true) });
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, '');
+    const log = env.context.extension_settings.characterSaver.decisionLog[0];
+    assert.equal(log.confirmed, false);
+    assert.equal(log.rejected, true);
+    assert.equal(log.retryable, false);
+});
+
+test('systemone contract review filters per noul and sends the complete stem at the limit', async () => {
+    const stem = 'x'.repeat(400_000);
+    const env = setup({
+        decisionNoulThreshold: 0.7,
+        decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' },
+    }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: stem, key: ['Alice'] },
+    } } });
+    env.context.__contractNouls = { candidate_0: 0.9, candidate_1: 0.2, candidate_2: 0.8 };
+    const update = contractXml('- Trait= Patient\n- Behaviour= Scene-only panic\n- Goals= Find her brother');
+    env.context.chat.push({ mes: `The story establishes lasting facts.\n${wrap(update, true)}` });
+    await env.api.processUpdates(0);
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.match(saved.content, /- Trait= Patient/);
+    assert.match(saved.content, /- Goals= Find her brother/);
+    assert.doesNotMatch(saved.content, /Behaviour|Scene-only panic/);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.deepEqual(Object.keys(body.questions).sort(), ['candidate_0', 'candidate_1', 'candidate_2']);
+    assert.equal(body.state.existing_stem, stem);
+    assert.equal(body.state.timestamp, '2025-01-02T03:04');
+    assert.equal('story' in body.state, false);
+    assert.doesNotMatch(JSON.stringify(body), /The story establishes lasting facts\./);
+    assert.ok(body.questions.candidate_0.criteria.true);
+    assert.ok(body.questions.candidate_0.criteria.false);
+});
+
+test('an overlong contract stem stays retryable without a request or silent truncation', async () => {
+    const longStem = 'x'.repeat(400_001);
+    const env = setup({
+        decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' },
+    }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: longStem, key: ['Alice'] },
+    } } });
+    const original = wrap(contractXml('- Trait= Patient'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, original);
+    const log = env.context.extension_settings.characterSaver.decisionLog[0];
+    assert.equal(log.retryable, true);
+    assert.match(log.error, /400000-character/);
+    assert.equal(log.stem, longStem);
+});
+
+test('a missing systemone fact answer keeps the whole update retryable', async () => {
+    const env = setup({ decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
+    env.context.__fetchResponder = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ answers: { candidate_0: { noul: 0.99, type: 'noul' } } }),
+    });
+    const original = wrap(contractXml('- Trait= Calm\n- Goals= Find answers'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].retryable, true);
+});
+
+test('canonical final content is duplicate-checked after filtering', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = JSON.stringify({ accepted: ['candidate_0'] });
+    const update = contractXml('- Trait= Calm\n- Intimacy= rejected scene detail');
+    env.context.chat.push({ mes: wrap(update, true) }, { mes: wrap(update, true) });
+    await env.api.processUpdates(0);
+    await env.api.processUpdates(1);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment.startsWith('Update Alice')).length, 1);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.chat[1].mes, '');
+});
+
+test('a stem change during contract review causes a fresh review before commit', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Old stem.', key: ['Alice'] },
+    } } });
+    const started = deferred();
+    const firstAnswer = deferred();
+    let requests = 0;
+    const bodies = [];
+    env.context.__fetchResponder = (url, options) => {
+        requests++;
+        bodies.push(JSON.parse(options.body));
+        if (requests === 1) {
+            started.resolve();
+            return firstAnswer.promise;
+        }
+        return acceptedAllChatResponse(options);
+    };
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Patient'), true) });
+    const pending = env.api.processUpdates(0);
+    await started.promise;
+    env.world.entries[1] = { uid: 1, comment: 'Update Alice #1', content: 'New active fact.', disable: false };
+    firstAnswer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[0].options));
+    await pending;
+    assert.equal(requests, 2);
+    assert.match(bodies[1].messages[1].content, /New active fact\./);
+    assert.equal(env.calls.save, 1);
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #2'));
+});
+
+test('pausing during contract review prevents the write and allows a clean retry', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const started = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = (url, options) => {
+        started.resolve();
+        return answer.promise;
+    };
+    const original = wrap(contractXml('- Trait= Calm'), true);
+    env.context.chat.push({ mes: original });
+    const pending = env.api.processUpdates(0);
+    await started.promise;
+    env.api.setPausedForChat(true);
+    answer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[0].options));
+    await pending;
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.context.chat[0].mes, original);
+    env.api.setPausedForChat(false);
+    env.context.__fetchResponder = null;
+    await env.api.processUpdates(0);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('same-reply contract updates merge into creation without an update entry or counter', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = `<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n- Role= merchant\n- Relationships=\n  - Bob= role=friend; trust=low\n- Trait= Calm\n</npc>`;
+    const update = contractXml([
+        '- Age= 31',
+        '- Goals= Find her brother',
+        '- Relationships=',
+        '  - Bob= trust=high; affection=warm',
+        '  - Carol= role=sister',
+        '- Status= remove me',
+    ].join('\n'));
+    env.context.chat.push({ mes: `Story: Alice grows.\n${wrap(creation)}\n${wrap(update, true)}` });
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC']);
+    const character = entries[0];
+    assert.match(character.content, /- Age= 31/);
+    assert.doesNotMatch(character.content, /- Age= 30/);
+    assert.match(character.content, /- Goals= Find her brother/);
+    assert.match(character.content, /- Trait= Calm/);
+    assert.match(character.content, /Bob= role=friend; trust=high; affection=warm/);
+    assert.match(character.content, /Carol= role=sister/);
+    assert.doesNotMatch(character.content, /Status|remove me|trust=low/);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters.length, 0);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.chat[0].mes, 'Story: Alice grows.');
+    assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].kind, 'contract-merge');
+});
+
+test('a failed same-reply merge keeps both blocks and never falls back to a standalone update', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n- Trait= Calm\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    const original = `Story.\n${wrap(creation)}\n${wrap(update, true)}`;
+    env.context.chat.push({ mes: original });
+    env.context.__fetchResponder = async () => { throw new Error('temporary outage'); };
+    await env.handlers.message(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+
+    env.context.__fetchResponder = null;
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC']);
+    assert.match(entries[0].content, /- Goals= Find her brother/);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters.length, 0);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+});
+
+test('the contract schema covers every mandatory and optional intro attribute', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml([
+        '- Age= 30',
+        '- Apparent age= 32',
+        '- Role= merchant',
+        '- head= Short hair',
+        '- body= Tall',
+        '- attire= Cloak',
+        '- Behaviour= Habitual calm',
+        '- Speech= Terse sentences',
+        '- Color= #AABBCC',
+        '- Background= Former soldier',
+        '- Goals= Find family',
+        '- Beliefs= Value loyalty',
+        '- Preferences= Drink tea',
+        '- Dislikes= Cruelty',
+        '- Intimacy= Clear boundaries',
+        '- Skills= Swordsmanship',
+        '- Trait= Kind',
+        '- Relationships=',
+        '  - Bob= role=friend',
+    ].join('\n')));
+    const expected = ['Age', 'Apparent age', 'Role', 'head', 'body', 'attire', 'Behaviour', 'Speech',
+        'Color', 'Background', 'Relationships', 'Goals', 'Beliefs', 'Preferences', 'Dislikes',
+        'Intimacy', 'Skills', 'Trait'];
+    assert.deepEqual(Array.from(prepared.candidates, candidate => candidate.attribute).sort(), expected.sort());
+});
+
+test('invalid calendar timestamps, nested elements, and non-finite nouls fail closed', () => {
+    const env = setup();
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Trait= Calm', 'name="Alice" timestamp="2025-02-29T10:00"')).retryable, true);
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Trait= Calm', 'name="Alice" timestamp="2024-02-29T10:00"')).retryable, false);
+    const nested = '<npc_update name="Alice" timestamp="2025-01-02T03:04">\n- Trait= Calm\n'
+        + '<npc_update name="Bob" timestamp="2025-01-02T03:04">\n- Trait= Bold\n</npc_update>\n</npc_update>';
+    assert.equal(env.api.prepareContractUpdate(nested).retryable, true);
+    const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Calm'));
+    const parsed = env.api.parseContractDecisionsResponse({ answers: { candidate_0: { noul: 2 } } }, prepared);
+    assert.equal(parsed.retryable, true);
+    assert.deepEqual(Array.from(parsed.acceptedIds), []);
+});
+
+test('exact duplicate facts are removed before semantic review', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml([
+        '- Trait= Calm',
+        '- Trait= Calm',
+        '- Relationships=',
+        '  - Bob= role=friend; trust=high',
+        '  - Bob= role=friend; trust=high',
+    ].join('\n')));
+    assert.equal(prepared.candidates.length, 3);
+    assert.equal((prepared.content.match(/- Trait=/g) || []).length, 1);
+    assert.equal((prepared.content.match(/- Bob=/g) || []).length, 1);
+    assert.match(prepared.content, /Bob= role=friend; trust=high/);
+});
+
+test('decisions mode uses a labeled string state and filters by candidate noul', async () => {
+    const env = setup({
+        decisionApiMode: 'decisions',
+        decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' },
+    });
+    env.context.__contractNouls = { candidate_0: 0.9, candidate_1: 0.1 };
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Patient\n- Behaviour= Temporary panic'), true) });
+    await env.api.processUpdates(0);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.equal(typeof body.state, 'string');
+    assert.match(body.state, /contract_rules:/);
+    assert.match(body.state, /timestamp: 2025-01-02T03:04/);
+    assert.match(body.state, /candidates:/);
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.match(saved.content, /- Trait= Patient/);
+    assert.doesNotMatch(saved.content, /Behaviour|Temporary panic/);
+});
+
+test('pause immediately after a merged creation save cannot leave a standalone update behind', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n- Trait= Calm\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    env.context.chat.push({ mes: `Story.\n${wrap(creation)}\n${wrap(update, true)}` });
+    const save = env.context.saveWorldInfo;
+    env.context.saveWorldInfo = async (...args) => {
+        await save(...args);
+        env.api.setPausedForChat(true);
+    };
+    await env.handlers.message(0);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+    assert.deepEqual(Object.values(env.world.entries).map(entry => entry.comment), ['Character: Alice', 'All NPC']);
+    env.api.setPausedForChat(false);
+    await env.handlers.message(0);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment.startsWith('Update')).length, 0);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters.length, 0);
+});
+
+test('standalone processing also defers a failed same-reply merge instead of saving it separately', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    const original = `Story.\n${wrap(creation)}\n${wrap(update, true)}`;
+    env.context.chat.push({ mes: original });
+    env.context.__fetchResponder = async () => { throw new Error('temporary outage'); };
+    await env.api.processMessage(0);
+    await env.api.processUpdates(0);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.context.chat[0].mes, original);
+});
+
+test('a mixed sibling wrapper merges the new NPC and saves only the independent update', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const aliceUpdate = contractXml('- Goals= Find her brother');
+    const bobUpdate = contractXml('- Trait= Bold', 'name="Bob" timestamp="2025-01-02T03:04"');
+    env.context.chat.push({ mes: `Story.\n${wrap(creation)}\n${wrap(`${aliceUpdate}\n${bobUpdate}`, true)}` });
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC', 'Update Bob #1']);
+    assert.match(entries[0].content, /- Goals= Find her brother/);
+    assert.match(entries[2].content, /- Trait= Bold/);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters.length, 1);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].characterName, 'Bob');
+});
+
+test('a contract duplicate reuses an identity-valid retry entry with fresh activation checks', async () => {
+    const finalContent = '<npc_update name="Alice" timestamp="2025-01-02T03:04">\n- Trait= Calm\n</npc_update>';
+    const env = setup({
+        separateUpdateEntries: true,
+        decisionConnection: testDecisionConnection,
+        retryableUpdateEntries: { '["Test","1"]': { identity: 'retry-current' } },
+    }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: 'Existing stem.', key: ['Alice'] },
+        1: { uid: 1, comment: 'Update Alice #1', content: finalContent, disable: true, characterSaverIdentity: 'retry-current' },
+    } } });
+    env.context.__decisionAnswer = JSON.stringify({ accepted: ['candidate_0'] });
+    const update = contractXml('- Trait= Calm\n- Intimacy= rejected detail');
+    env.context.chat.push({ mes: wrap(update, true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.world.entries[1].disable, false);
+    assert.equal(Object.keys(env.world.entries).length, 2);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters.length, 0);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('an ambiguous creation relationship layout fails the merge instead of dropping content', () => {
+    const env = setup();
+    const creation = '<npc name="Alice">\n- Relationships=\n  - Bob= role=friend\norphan text\n- Trait= Calm\n</npc>';
+    const merged = env.api.mergeContractFieldsIntoCreation(creation, [{
+        attribute: 'Relationships',
+        relationships: [{ name: 'Carol', properties: [{ name: 'role', value: 'sister' }] }],
+    }]);
+    assert.equal(merged, null);
+});
+
+test('an edited creation aborts before save and keeps both source blocks', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    const original = `Story.\n${wrap(creation)}\n${wrap(update, true)}`;
+    env.context.chat.push({ mes: original });
+    const started = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        started.resolve();
+        return answer.promise;
+    };
+    const pending = env.handlers.message(0);
+    await started.promise;
+    const edited = original.replace('- Age= 30', '- Age= 99');
+    env.context.chat[0].mes = edited;
+    answer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[0].options));
+    await pending;
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, edited);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+});
+
+test('a real regeneration rerun processes the edited creation once without duplicates', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    const original = `Story.\n${wrap(creation)}\n${wrap(update, true)}`;
+    env.context.chat.push({ mes: original });
+    const started = deferred();
+    const answer = deferred();
+    let requests = 0;
+    env.context.__fetchResponder = (url, options) => {
+        requests++;
+        if (requests === 1) {
+            started.resolve();
+            return answer.promise;
+        }
+        return acceptedAllChatResponse(options);
+    };
+    const pending = env.handlers.message(0);
+    await started.promise;
+    env.context.chat[0].mes = original.replace('- Age= 30', '- Age= 99');
+    const regenerationEvent = env.handlers.message(0);
+    answer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[0].options));
+    await Promise.all([pending, regenerationEvent]);
+    const characters = Object.values(env.world.entries).filter(entry => entry.comment === 'Character: Alice');
+    assert.equal(characters.length, 1);
+    assert.match(characters[0].content, /- Age= 99/);
+    assert.match(characters[0].content, /- Goals= Find her brother/);
+    assert.equal(env.calls.save, 1);
+    assert.equal(requests, 2);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+});
+
+test('an unrelated edited creation does not block an independent merge cleanup', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const aliceCreation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const bobCreation = '<npc name="Bob" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 40\n</npc>';
+    const aliceUpdate = contractXml('- Goals= Find her brother');
+    const bobUpdate = contractXml('- Skills= Swordsmanship', 'name="Bob" timestamp="2025-01-02T03:04"');
+    const original = `Story.\n${wrap(aliceCreation)}\n${wrap(aliceUpdate, true)}\n${wrap(bobCreation)}\n${wrap(bobUpdate, true)}`;
+    env.context.chat.push({ mes: original });
+    const bobReviewStarted = deferred();
+    const bobAnswer = deferred();
+    let requests = 0;
+    env.context.__fetchResponder = (url, options) => {
+        requests++;
+        if (requests === 2) {
+            bobReviewStarted.resolve();
+            return bobAnswer.promise;
+        }
+        return acceptedAllChatResponse(options);
+    };
+    const pending = env.handlers.message(0);
+    await bobReviewStarted.promise;
+    env.context.chat[0].mes = original.replace('- Age= 40', '- Age= 99');
+    bobAnswer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[1].options));
+    await pending;
+    assert.equal(env.calls.save, 1);
+    assert.deepEqual(Object.values(env.world.entries).map(entry => entry.comment), ['Character: Alice', 'All NPC']);
+    assert.ok(!env.context.chat[0].mes.includes(aliceCreation));
+    assert.ok(!env.context.chat[0].mes.includes(aliceUpdate));
+    assert.ok(env.context.chat[0].mes.includes('- Age= 99'));
+    assert.ok(env.context.chat[0].mes.includes(bobUpdate));
+});
+
+test('a fixed-point truncation marker stem still fails the length cap', async () => {
+    const stem = `\n[... earlier entries truncated ...]\n${'x'.repeat(400_000)}`;
+    const env = setup({ decisionConnection: testDecisionConnection });
+    assert.equal(env.api.truncateStemForPrompt(stem), stem);
+    env.world.entries[0] = { uid: 0, comment: 'Character: Alice', content: stem, key: ['Alice'] };
+    const original = wrap(contractXml('- Trait= Calm'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(env.context.extension_settings.characterSaver.decisionLog[0].retryable, true);
+});
+
+test('regeneration from contract-plus-legacy to duplicate legacy uses only the fresh plan', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const contractUpdate = contractXml('- Goals= Find her brother');
+    const legacyUpdate = '<npc name="Alice">Legacy prose.</npc>';
+    const original = `Story.\n${wrap(creation)}\n${wrap(contractUpdate, true)}\n${wrap(legacyUpdate, true)}`;
+    const regenerated = `Story.\n${wrap(creation)}\n${wrap(legacyUpdate, true)}\n${wrap(legacyUpdate, true)}`;
+    env.context.chat.push({ mes: original });
+    const started = deferred();
+    const answer = deferred();
+    env.context.__fetchResponder = () => {
+        started.resolve();
+        return answer.promise;
+    };
+    const pending = env.handlers.message(0);
+    await started.promise;
+    env.context.chat[0].mes = regenerated;
+    const regenerationEvent = env.handlers.message(0);
+    answer.resolve(acceptedAllChatResponse(env.context.__fetchCalls[0].options));
+    await Promise.all([pending, regenerationEvent]);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC', 'Update for Alice']);
+    assert.doesNotMatch(entries[0].content, /Find her brother/);
+    assert.equal(entries[2].content, legacyUpdate);
+    assert.equal(env.calls.save, 2);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+});
+
+test('malformed body markup stays retryable instead of being saved or finally cleaned', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const malformed = contractXml('- Trait= Calm\n  <broken');
+    assert.equal(env.api.prepareContractUpdate(malformed).retryable, true);
+    assert.equal(env.api.prepareContractUpdate(contractXml('<!-- a -- b -->\n- Trait= Calm')).retryable, true);
+    const original = wrap(malformed, true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    assert.equal(env.context.chat[0].mes, original);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+});
+
+test('conflicting values for one fact identity stay retryable', () => {
+    const env = setup();
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Age= 30\n- Age= 31')).retryable, true);
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Relationships=\n  - Bob= role=friend; role=enemy')).retryable, true);
+    assert.equal(env.api.prepareContractUpdate(contractXml('- Relationships=\n  - Bob= role=friend; Role=enemy')).retryable, true);
+});
+
+test('legacy prose with a field-like line remains on the legacy path', async () => {
+    const env = setup();
+    const content = 'Name: Alice\n- Trait= Calm';
+    assert.equal(env.api.prepareContractUpdate(content).contract, false);
+    env.context.chat.push({ mes: wrap(content, true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.world.entries[0].comment, 'Update for Alice');
+    assert.equal(env.world.entries[0].content, content);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('an original legacy update beside a same-reply merge is processed in the first event', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const contractUpdate = contractXml('- Goals= Find her brother');
+    const legacyUpdate = '<npc name="Alice">Legacy prose.</npc>';
+    env.context.chat.push({ mes: `Story.\n${wrap(creation)}\n${wrap(contractUpdate, true)}\n${wrap(legacyUpdate, true)}` });
+    await env.handlers.message(0);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC', 'Update for Alice']);
+    assert.equal(entries[2].content, legacyUpdate);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+    assert.equal(env.context.__fetchCalls.length, 1);
+});
+
+test('multiline canonical values keep continuation indentation when reparsed and merged', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml('- Background= first\n  second\n- Status= drop'));
+    assert.match(prepared.content, /- Background= first\n  second/);
+    const reparsed = env.api.prepareContractUpdate(prepared.content);
+    assert.equal(reparsed.retryable, false);
+    assert.equal(reparsed.candidates.length, 1);
+    assert.equal(reparsed.candidates[0].value, 'first\nsecond');
+    const merged = env.api.mergeContractFieldsIntoCreation('<npc name="Alice">\n- Trait= Calm\n</npc>', [
+        { attribute: 'Background', value: 'first\nsecond' },
+    ]);
+    assert.match(merged, /- Background= first\n  second/);
+});
+
+test('creation merging accepts both NPC tags and preserves the original closing tag', () => {
+    const env = setup();
+    const upper = env.api.mergeContractFieldsIntoCreation('<NPC name="Alice">\n- Age= 30\n</NPC>', [
+        { attribute: 'Age', value: '31' },
+    ]);
+    assert.ok(upper.startsWith('<NPC'));
+    assert.ok(upper.endsWith('</NPC>'));
+    assert.doesNotMatch(upper, /<\/npc>/);
+    const updateTag = env.api.mergeContractFieldsIntoCreation('<npc_update name="Alice">\n- Age= 30\n</npc_update>', [
+        { attribute: 'Age', value: '31' },
+    ]);
+    assert.ok(updateTag.startsWith('<npc_update'));
+    assert.ok(updateTag.endsWith('</npc_update>'));
+    assert.match(updateTag, /- Age= 31/);
+});
+
+test('contract updates are numbered even when legacy append and decision gating are off', async () => {
+    const env = setup({ separateUpdateEntries: false, useDecisionModel: false, decisionConnection: testDecisionConnection });
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    await env.api.processUpdates(0);
+    assert.equal(env.world.entries[0].comment, 'Update Alice #1');
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
+});
+
+test('a creation edit during saveWorldInfo rolls back the stale write before rerun', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const update = contractXml('- Goals= Find her brother');
+    const original = `Story.\n${wrap(creation)}\n${wrap(update, true)}`;
+    env.context.chat.push({ mes: original });
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    env.context.chat[0].mes = original.replace('- Age= 30', '- Age= 99');
+    const regenerationEvent = env.handlers.message(0);
+    finishSave.resolve();
+    await Promise.all([pending, regenerationEvent]);
+    const characters = Object.values(env.world.entries).filter(entry => entry.comment === 'Character: Alice');
+    assert.equal(characters.length, 1);
+    assert.match(characters[0].content, /- Age= 99/);
+    assert.match(characters[0].content, /- Goals= Find her brother/);
+    assert.equal(env.calls.save, 3);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+    const recent = env.context.extension_settings.characterSaver.recentEntries.filter(entry => entry.kind === 'character');
+    assert.equal(recent.length, 1);
+    assert.doesNotMatch(recent[0].preview, /Age= 30/);
+});
+
+test('a save-await X-to-L regeneration rolls back the stale merge and uses the fresh plan', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const creation = '<npc name="Alice" timestamp="2025-01-02T03:04" color="#AABBCC">\n- Age= 30\n</npc>';
+    const contractUpdate = contractXml('- Goals= Find her brother');
+    const legacyUpdate = '<npc name="Alice">Legacy prose.</npc>';
+    const original = `Story.\n${wrap(creation)}\n${wrap(contractUpdate, true)}\n${wrap(legacyUpdate, true)}`;
+    const regenerated = `Story.\n${wrap(creation)}\n${wrap(legacyUpdate, true)}\n${wrap(legacyUpdate, true)}`;
+    env.context.chat.push({ mes: original });
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    env.context.chat[0].mes = regenerated;
+    const regenerationEvent = env.handlers.message(0);
+    finishSave.resolve();
+    await Promise.all([pending, regenerationEvent]);
+    const entries = Object.values(env.world.entries);
+    assert.deepEqual(entries.map(entry => entry.comment), ['Character: Alice', 'All NPC', 'Update for Alice']);
+    assert.doesNotMatch(entries[0].content, /Find her brother/);
+    assert.equal(entries[2].content, legacyUpdate);
+    assert.equal(env.calls.save, 4);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+});
+
+test('a contract update edit during saveWorldInfo rolls back before counter and recent-log effects', async () => {
+    const env = setup({ separateUpdateEntries: true, decisionConnection: testDecisionConnection });
+    const originalUpdate = contractXml('- Trait= Calm');
+    const regeneratedUpdate = contractXml('- Trait= Bold');
+    env.context.chat.push({ mes: `Story.\n${wrap(originalUpdate, true)}` });
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    env.context.chat[0].mes = `Story.\n${wrap(regeneratedUpdate, true)}`;
+    const regenerationEvent = env.handlers.message(0);
+    finishSave.resolve();
+    await Promise.all([pending, regenerationEvent]);
+    const updates = Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].content, /- Trait= Bold/);
+    assert.doesNotMatch(updates[0].content, /- Trait= Calm/);
+    assert.equal(env.calls.save, 3);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries.length, 1);
+    assert.match(env.context.extension_settings.characterSaver.recentEntries[0].preview, /Bold/);
+    assert.equal(env.context.chat[0].mes, 'Story.');
+});
+
+test('a chat switch during saveWorldInfo keeps the completed creation write', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push({ mes: wrap('<npc name="Alice">\n- Age= 30\n</npc>') });
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: 'Other chat' }];
+    await env.handlers.chat();
+    finishSave.resolve();
+    await pending;
+    const characters = Object.values(env.world.entries).filter(entry => entry.comment === 'Character: Alice');
+    assert.equal(characters.length, 1);
+    assert.match(characters[0].content, /- Age= 30/);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries.length, 1);
+    assert.equal(env.context.chat[0].mes, 'Other chat');
+});
+
+test('a chat switch during saveWorldInfo keeps the contract write, counter, and recent entry', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: 'Other chat' }];
+    await env.handlers.chat();
+    finishSave.resolve();
+    await pending;
+    const updates = Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].content, /- Trait= Calm/);
+    assert.equal(env.calls.save, 1);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters[0].lastNumber, 1);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries.length, 1);
+    assert.equal(env.context.chat[0].mes, 'Other chat');
+});
+
+test('a source edit with a chat switch during saveWorldInfo still rolls back creation', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const original = wrap('<npc name="Alice">\n- Age= 30\n</npc>');
+    env.context.chat.push({ mes: original });
+    const sourceChat = env.context.chat;
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    sourceChat[0].mes = original.replace('- Age= 30', '- Age= 99');
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: 'Other chat' }];
+    await env.handlers.chat();
+    finishSave.resolve();
+    await pending;
+    const characters = Object.values(env.world.entries).filter(entry => entry.comment === 'Character: Alice');
+    assert.equal(characters.length, 0);
+    assert.equal(env.calls.save, 2);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries?.length || 0, 0);
+    assert.match(sourceChat[0].mes, /- Age= 99/);
+    assert.equal(env.context.chat[0].mes, 'Other chat');
+});
+
+test('a source edit with a chat switch during saveWorldInfo still rolls back the contract write', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    const original = wrap(contractXml('- Trait= Calm'), true);
+    env.context.chat.push({ mes: original });
+    const sourceChat = env.context.chat;
+    const saveStarted = deferred();
+    const finishSave = deferred();
+    const save = env.context.saveWorldInfo;
+    let saves = 0;
+    env.context.saveWorldInfo = async (...args) => {
+        saves++;
+        if (saves === 1) {
+            saveStarted.resolve();
+            await finishSave.promise;
+        }
+        return save(...args);
+    };
+    const pending = env.handlers.message(0);
+    await saveStarted.promise;
+    sourceChat[0].mes = original.replace('- Trait= Calm', '- Trait= Bold');
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: 'Other chat' }];
+    await env.handlers.chat();
+    finishSave.resolve();
+    await pending;
+    const updates = Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1');
+    assert.equal(updates.length, 0);
+    assert.equal(env.calls.save, 2);
+    assert.equal(env.context.extension_settings.characterSaver.updateEntryCounters?.length || 0, 0);
+    assert.equal(env.context.extension_settings.characterSaver.recentEntries?.length || 0, 0);
+    assert.match(sourceChat[0].mes, /- Trait= Bold/);
+    assert.equal(env.context.chat[0].mes, 'Other chat');
+});
+
+test('retry button saves a contract update after an overlong stem is shortened', async () => {
+    const longStem = 'x'.repeat(400_001);
+    const env = setup({ decisionConnection: testDecisionConnection }, { Test: { entries: {
+        0: { uid: 0, comment: 'Character: Alice', content: longStem, key: ['Alice'] },
+    } } });
+    const original = wrap(contractXml('- Trait= Patient'), true);
+    env.context.chat.push({ mes: original });
+    await env.handlers.message(0);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.__fetchCalls, undefined);
+    assert.equal(env.context.chat[0].mes, original);
+
+    await vm.runInContext('renderSettings()', env.context);
+    env.world.entries[0].content = 'Short stem';
+    const button = env.element('char_saver_retry_open_blocks_button');
+    await button.listeners.click();
+
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.ok(saved);
+    assert.match(saved.content, /- Trait= Patient/);
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('retryOpenBlocks processes open messages oldest first', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push(
+        { mes: wrap('<npc name="Alice">\n- Trait= Calm\n</npc>') },
+        { mes: wrap(contractXml('- Goals= Find her brother'), true) },
+    );
+    let creationSavedBeforeDecision = false;
+    const fetch = env.context.fetch;
+    env.context.fetch = async (...args) => {
+        creationSavedBeforeDecision ||= Object.values(env.world.entries)
+            .some(entry => entry.comment === 'Character: Alice');
+        return fetch(...args);
+    };
+
+    const result = await env.api.retryOpenBlocks();
+    assert.equal(result.attempted, 2);
+    assert.equal(result.remaining, 0);
+    assert.equal(result.cancelled, false);
+    assert.equal(creationSavedBeforeDecision, true);
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Character: Alice'));
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'));
+    assert.equal(env.context.chat[0].mes, '');
+    assert.equal(env.context.chat[1].mes, '');
+});
+
+test('manual retry queues a rerun when a decision is already running', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.handlers.message(0);
+    await firstFetchStarted.promise;
+    const manualPromise = env.api.retryOpenBlocks();
+    finishFirstFetch.resolve();
+    const [manual] = await Promise.all([manualPromise, first]);
+    assert.equal(manual.attempted, 1);
+    assert.equal(manual.remaining, 0);
+    assert.equal(manual.cancelled, false);
+
+    assert.equal(fetches, 2);
+    const updates = Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1');
+    assert.equal(updates.length, 1);
+    assert.match(updates[0].content, /- Trait= Calm/);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a second manual retry click queues another pass', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    const second = await env.api.retryOpenBlocks();
+    assert.equal(second.running, true);
+    assert.equal(second.queued, true);
+    assert.equal(second.cancelled, false);
+    finishFirstFetch.resolve();
+    const firstResult = await first;
+
+    assert.equal(fetches, 2);
+    assert.equal(firstResult.attempted, 2);
+    assert.equal(firstResult.remaining, 0);
+    assert.equal(firstResult.cancelled, false);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a manual retry in a new chat is independent of an active retry in the old chat', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const sourceChat = env.context.chat;
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const oldRetry = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    env.context.chat_metadata = { characterSaverWorld: 'Test', world_info: 'Test' };
+    env.context.chat = [{ mes: wrap(contractXml('- Trait= Bold', 'name="Bob" timestamp="2025-01-02T03:04"'), true) }];
+    await env.handlers.chat();
+
+    const newResult = await env.api.retryOpenBlocks();
+    assert.equal(newResult.remaining, 0);
+    assert.equal(newResult.cancelled, false);
+    assert.ok(Object.values(env.world.entries).some(entry => entry.comment === 'Update Bob #1'));
+    assert.equal(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'), false);
+    assert.equal(env.context.chat[0].mes, '');
+
+    finishFirstFetch.resolve();
+    const oldResult = await oldRetry;
+    assert.equal(oldResult.cancelled, true);
+    assert.equal(oldResult.remaining, 1);
+    assert.match(sourceChat[0].mes, /- Trait= Calm/);
+    assert.equal(Object.values(env.world.entries).some(entry => entry.comment === 'Update Alice #1'), false);
+    assert.equal(fetches, 2);
+});
+
+test('manual retry after unpause starts fresh instead of attaching to a cancelled state', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.__decisionAnswer = 'not-json';
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        } else {
+            env.context.__decisionAnswer = undefined;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.handlers.message(0);
+    await firstFetchStarted.promise;
+    env.api.setPausedForChat(true);
+    env.api.setPausedForChat(false);
+    const manualPromise = env.api.retryOpenBlocks();
+    finishFirstFetch.resolve();
+    const [manual] = await Promise.all([manualPromise, first]);
+
+    assert.equal(fetches, 2);
+    assert.equal(manual.remaining, 0);
+    assert.equal(manual.cancelled, false);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('a manual retry click while paused is cancelled and works after unpause', async () => {
+    const env = setup({ decisionConnection: testDecisionConnection });
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm'), true) });
+    const firstFetchStarted = deferred();
+    const finishFirstFetch = deferred();
+    const fetch = env.context.fetch;
+    let fetches = 0;
+    env.context.fetch = async (...args) => {
+        fetches++;
+        if (fetches === 1) {
+            firstFetchStarted.resolve();
+            await finishFirstFetch.promise;
+        }
+        return fetch(...args);
+    };
+
+    const first = env.api.retryOpenBlocks();
+    await firstFetchStarted.promise;
+    env.api.setPausedForChat(true);
+    const second = await env.api.retryOpenBlocks();
+    assert.equal(second.cancelled, true);
+    assert.notEqual(second.queued, true);
+    assert.equal(second.remaining, 1);
+
+    finishFirstFetch.resolve();
+    const firstResult = await first;
+    assert.equal(firstResult.cancelled, true);
+    assert.equal(firstResult.remaining, 1);
+    assert.equal(fetches, 1);
+    assert.equal(Object.keys(env.world.entries).length, 0);
+
+    env.api.setPausedForChat(false);
+    const retry = await env.api.retryOpenBlocks();
+    assert.equal(retry.remaining, 0);
+    assert.equal(retry.cancelled, false);
+    assert.equal(fetches, 2);
+    assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
+    assert.equal(env.context.chat[0].mes, '');
 });
