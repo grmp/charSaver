@@ -84,6 +84,7 @@ function setup(customSettings = {}, initialWorlds = {}) {
                 json: async () => ({ answers: {
                     on_character: { noul: context.__noulOnCharacter ?? context.__noul ?? 0.9, type: 'noul' },
                     adds_new_information: { noul: context.__noulNewInfo ?? context.__noul ?? 0.9, type: 'noul' },
+                    consistent_with_stem: { noul: context.__noulConsistent ?? context.__noul ?? 0.9, type: 'noul' },
                 } }),
             };
         },
@@ -2278,13 +2279,19 @@ test('systemone base URL is called directly with a typed noul question and Beare
     assert.equal(body.model, 'jev-latest');
     assert.equal(body.questions.on_character.type, 'noul');
     assert.equal(body.questions.adds_new_information.type, 'noul');
+    assert.equal(body.questions.consistent_with_stem.type, 'noul');
     assert.match(body.questions.on_character.instructions, /`proposed_update`/);
     assert.match(body.questions.on_character.instructions, /`character`/);
     assert.match(body.questions.adds_new_information.instructions, /`existing_stem`/);
-    assert.ok(body.questions.on_character.criteria.true);
+    assert.match(body.questions.consistent_with_stem.instructions, /`existing_stem`/);
+    assert.match(body.questions.on_character.criteria.true, /other people, factions, objects, or topics/);
+    assert.doesNotMatch(body.questions.on_character.criteria.true, /Every statement/);
     assert.ok(body.questions.on_character.criteria.false);
     assert.ok(body.questions.adds_new_information.criteria.true);
     assert.ok(body.questions.adds_new_information.criteria.false);
+    assert.doesNotMatch(body.questions.adds_new_information.criteria.true, /contradict/);
+    assert.ok(body.questions.consistent_with_stem.criteria.true);
+    assert.ok(body.questions.consistent_with_stem.criteria.false);
     assert.equal(body.state.character, 'Test Dummy');
     assert.match(body.state.proposed_update, /new skill/);
 });
@@ -2306,6 +2313,15 @@ test('decisions mode appends /decisions to the base URL and uses a string state'
     assert.ok(body.questions.on_character.criteria.true);
     assert.ok(body.questions.on_character.criteria.false);
     assert.ok(body.questions.adds_new_information.criteria.true);
+    assert.ok(body.questions.consistent_with_stem.criteria.false);
+    for (const question of Object.values(body.questions)) {
+        for (const text of [question.instructions, question.criteria.true, question.criteria.false]) {
+            assert.ok(!text.includes('`'), `string-state question must not contain field references: ${text}`);
+        }
+    }
+    assert.match(body.questions.on_character.instructions, /the proposed update/);
+    assert.match(body.questions.on_character.instructions, /the named character/);
+    assert.match(body.questions.adds_new_information.instructions, /the existing character stem/);
     assert.equal(body.model, 'liquid/d1.2');
 });
 
@@ -2336,6 +2352,7 @@ test('confirmation requires every noul question to reach the threshold (AND); re
     const env = setup({ useDecisionModel: true, decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk-test-key' } });
     env.context.__noulOnCharacter = 0.99;
     env.context.__noulNewInfo = 0.3;
+    env.context.__noulConsistent = 0.99;
     const result = await env.api.testDecisionModel();
     assert.equal(result.ok, true);
     assert.equal(result.confirmed, false);
@@ -2343,11 +2360,17 @@ test('confirmation requires every noul question to reach the threshold (AND); re
     assert.equal(result.nouls.on_character, 0.99);
     assert.equal(result.nouls.adds_new_information, 0.3);
 
-    env.context.__noulOnCharacter = 0.99;
     env.context.__noulNewInfo = 0.99;
-    const both = await env.api.testDecisionModel();
-    assert.equal(both.confirmed, true);
-    assert.equal(both.noul, 0.99);
+    env.context.__noulConsistent = 0.2;
+    const inconsistent = await env.api.testDecisionModel();
+    assert.equal(inconsistent.confirmed, false);
+    assert.equal(inconsistent.noul, 0.2);
+    assert.equal(inconsistent.nouls.consistent_with_stem, 0.2);
+
+    env.context.__noulConsistent = 0.99;
+    const allConfirmed = await env.api.testDecisionModel();
+    assert.equal(allConfirmed.confirmed, true);
+    assert.equal(allConfirmed.noul, 0.99);
 
     // a missing answer for one question means no confirmation
     env.context.__fetchResponder = async () => ({
@@ -3289,6 +3312,16 @@ test('exact duplicate facts are removed before semantic review', () => {
     assert.match(prepared.content, /Bob= role=friend; trust=high/);
 });
 
+test('systemone contract questions reference the exact candidate array entry', () => {
+    const env = setup({ decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' } });
+    const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Calm'));
+    const body = env.api.buildContractDecisionsPayload('systemone', 'Alice', 'Existing stem.', prepared);
+    assert.match(body.questions.candidate_0.instructions, /`candidates\[0\]`/);
+    assert.doesNotMatch(body.questions.candidate_0.instructions, /`candidate_0`/);
+    assert.equal(body.state.candidates[0].id, 'candidate_0');
+    assert.match(body.questions.candidate_0.criteria.true, /agreements/);
+});
+
 test('decisions mode uses a labeled string state and filters by candidate noul', async () => {
     const env = setup({
         decisionApiMode: 'decisions',
@@ -3302,9 +3335,98 @@ test('decisions mode uses a labeled string state and filters by candidate noul',
     assert.match(body.state, /contract_rules:/);
     assert.match(body.state, /timestamp: 2025-01-02T03:04/);
     assert.match(body.state, /candidates:/);
+    for (const question of Object.values(body.questions)) {
+        assert.ok(!question.instructions.includes('`'), question.instructions);
+        assert.match(question.criteria.true, /agreements/);
+    }
+    assert.match(body.questions.candidate_0.instructions, /candidate candidate_0 from the candidates JSON/);
+    assert.match(body.questions.candidate_0.instructions, /the named character/);
+    assert.match(body.questions.candidate_0.instructions, /the complete existing character stem/);
     const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
     assert.match(saved.content, /- Trait= Patient/);
     assert.doesNotMatch(saved.content, /Behaviour|Temporary panic/);
+});
+
+test('clear contract rejection can be activated from its decision log button', async () => {
+    const env = setup({
+        decisionApiMode: 'decisions',
+        decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' },
+    });
+    env.context.__contractNouls = { candidate_0: 0.03 };
+    const content = contractXml(
+        '- Background= Signs a lasting contract with the Harbour Guild',
+        `name="Kira 'Kiki' Brandt" timestamp="2026-12-30T21:23"`
+    );
+    env.context.chat.push({ mes: wrap(content, true) });
+    await env.api.processUpdates(0);
+
+    assert.equal(Object.keys(env.world.entries).length, 0);
+    assert.equal(env.context.chat[0].mes, '');
+    const log = env.api.getDecisionLog()[0];
+    assert.equal(log.kind, 'contract');
+    assert.equal(log.rejected, true);
+    assert.equal(log.confirmed, false);
+    assert.equal(log.noul, 0.03);
+    assert.equal(log.worldName, 'Test');
+    assert.ok(env.api.renderDecisionLogRows(env.api.getDecisionLog()).includes('char-saver-decision-approve'));
+
+    const button = {
+        dataset: { index: '0' },
+        disabled: false,
+        listeners: {},
+        addEventListener(type, handler) { this.listeners[type] = handler; },
+    };
+    const list = {
+        innerHTML: '',
+        querySelectorAll: selector => selector === 'button.char-saver-decision-approve' ? [button] : [],
+    };
+    const container = {
+        querySelector: selector => selector === '#char-saver-decision-log' ? list : null,
+    };
+    const wire = vm.runInContext('wireDecisionLogContainer', env.context);
+    wire(container, {});
+    await button.listeners.click();
+
+    assert.equal(button.disabled, false);
+    assert.equal(env.context.__fetchCalls.length, 1, 'manual override must not call the decision model again');
+    const saved = Object.values(env.world.entries).find(entry => entry.comment.startsWith('Update '));
+    assert.ok(saved);
+    assert.equal(saved.disable, false);
+    assert.match(saved.content, /lasting contract with the Harbour Guild/);
+    assert.equal(env.api.getRecentEntries()[0].disabled, false);
+    assert.equal(env.api.getDecisionLog()[0].manualOverride, 'activated');
+    assert.equal(env.api.getDecisionLog()[0].uid, saved.uid);
+    assert.ok(list.innerHTML.includes('Current entry:'));
+    assert.ok(list.innerHTML.includes('ACTIVE'));
+    assert.ok(!list.innerHTML.includes('char-saver-decision-approve'));
+});
+
+test('legacy rejection log keeps world and uid for manual activation', async () => {
+    const env = setup({
+        useDecisionModel: true,
+        decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' },
+    });
+    env.context.__noul = 0.03;
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">A new lasting fact.</npc_update>', true) });
+    await env.api.processUpdates(0);
+
+    const log = env.api.getDecisionLog()[0];
+    assert.equal(log.worldName, 'Test');
+    assert.equal(typeof log.uid, 'number');
+    assert.equal(env.world.entries[log.uid].disable, true);
+    assert.ok(env.api.renderDecisionLogRows(env.api.getDecisionLog()).includes('char-saver-decision-approve'));
+    assert.ok(env.api.openDecisionLogWindow());
+    assert.ok(env.context.__fakeWindow.document.written.includes('char-saver-decision-approve'));
+
+    assert.equal(await env.api.activateDecisionLogEntry(log), true);
+    assert.equal(env.world.entries[log.uid].disable, false);
+    assert.equal(log.manualOverride, 'activated');
+    const html = env.api.renderDecisionLogRows(env.api.getDecisionLog());
+    assert.ok(html.includes('Current entry:'));
+    assert.ok(html.includes('ACTIVE'));
+    assert.ok(!html.includes('char-saver-decision-approve'));
+    assert.ok(env.context.__fakeWindow.document.written.includes('ACTIVE'));
+    assert.ok(!env.context.__fakeWindow.document.written.includes('char-saver-decision-approve'));
 });
 
 test('pause immediately after a merged creation save cannot leave a standalone update behind', async () => {

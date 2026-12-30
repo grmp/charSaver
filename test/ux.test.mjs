@@ -316,7 +316,7 @@ test('decision rejection and partial contract filtering show clear user toasts',
     env.context.__fetchResponder = async () => ({
         ok: true,
         status: 200,
-        json: async () => ({ answers: { on_character: { noul: 0.1 }, adds_new_information: { noul: 0.1 } } }),
+        json: async () => ({ answers: { on_character: { noul: 0.1 }, adds_new_information: { noul: 0.1 }, consistent_with_stem: { noul: 0.1 } } }),
     });
     env.context.chat.push({ mes: wrap('<npc_update name="Alice">Already known.</npc_update>', true) });
     await env.api.processUpdates(0);

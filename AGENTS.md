@@ -74,8 +74,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   ambiguous/malformed groups remain in the chat together with unsaved elements (retryable).
 - **Handle errors conservatively:** failed saves change neither lorebook nor message;
   only successfully processed blocks are removed. Retryable decision/activation errors keep
-  the affected block for retry; a clear decision-model NO is final. "All NPC" is maintained
-  as a shared constant entry (order 98, vectorized off).
+  the affected block for retry; a clear decision-model NO is final for automatic processing unless
+  the user explicitly chooses **Activate anyway**. "All NPC" is maintained as a shared constant
+  entry (order 98, vectorized off).
 - **Duplicate check before saving:** `isDuplicateContent` / `isDuplicateUpdate`
   compare whitespace-normalized content for the same character and exact appended chunks;
   arbitrary substrings and identical descriptions of different characters are not duplicates.
@@ -83,7 +84,8 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   horizontal whitespace. Active duplicates count as processed. Only deactivated entries marked
   in `settings.retryableUpdateEntries` are reused for decision retries only when the marker's
   identity matches the entry's `characterSaverIdentity`; clear NO, manual History actions,
-  stale UID markers and unknown legacy deactivation states remain final. Active duplicates win,
+  stale UID markers and unknown legacy deactivation states are final for automatic processing.
+  A clear NO can still be overridden explicitly through **Activate anyway**. Active duplicates win,
   then an identity-valid standalone numbered retry, regardless of object iteration order.
 - **Contract fact identity:** exact duplicate attributes/relationship properties are removed
   before review; relationship property names compare case-insensitively, and conflicting values
@@ -97,11 +99,13 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   no `ConnectionManagerRequestService`. Two legacy relevance modes (`settings.decisionApiMode`, default `auto`):
   - `chat`: POST `{baseUrl}/chat/completions` with OpenAI messages; only an explicit YES activates.
   - `decisions`/`systemone`: POST `{baseUrl}/decisions|systemone` (OpenRouter System One, NanoGPT)
-    with `{model, questions:{on_character, adds_new_information}, state}` — two atomic
-    `noul` questions (one judgment per question, `instructions` reference the state fields via
-    backticks) with `criteria:{true, false}` in **both** modes; `state` is an object for
-    `systemone` (`character`/`existing_stem`/`proposed_update`), a string with identically
-    named labels for `decisions` (NanoGPT format). Legacy relevance requests cap the stem at
+    with `{model, questions:{on_character, adds_new_information, consistent_with_stem}, state}` —
+    three atomic `noul` questions (character relevance, new information, and consistency) with
+    `criteria:{true, false}` in **both** modes. `state` is an object for `systemone`
+    (`character`/`existing_stem`/`proposed_update`), whose fields are referenced via backticks;
+    `decisions` uses a string with identically named labels and natural-language references.
+    Relevance requires at least one statement about the character, not that every statement is
+    exclusively about them. Legacy relevance requests cap the stem at
     `MAX_STEM_PROMPT_CHARS` (400000, tail with truncation marker) before sending; the decision log
     keeps the full stem. Contract requests never make a novelty decision on a truncated stem:
     overlong stems stay retryable without an HTTP request. The 400000 value is the hardcoded
@@ -114,11 +118,16 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   - Structured NPC contract updates always require this connection, independently of
     `useDecisionModel`. Chat mode returns strict JSON `{"accepted":["candidate_0"]}`;
     Decisions/System One uses one dynamic `noul` question per fact with `criteria` in both modes.
+    System One references the exact `candidates[index]` entry; the string-state `decisions` mode
+    uses the candidate ID and natural-language section names. Criteria explicitly allow lasting
+    relationships, agreements, roles, goals and circumstances involving other people or topics.
     Unknown IDs, missing answers, invalid probabilities and malformed JSON are retryable, never
-    approval. Only accepted facts are committed, as active separate numbered entries after
-    review; rejected fields are never written even to deactivated entries. Same-reply updates
-    for a new NPC are reviewed against the proposed creation and merged instead of receiving an
-    update UID/counter. Legacy clear-NO/retry-marker behavior below is unchanged.
+    approval. Only accepted facts are committed automatically, as active separate numbered entries
+    after review. A clear contract rejection writes nothing initially, but **Activate anyway** in
+    the Decision Log explicitly saves the complete valid candidate content through the normal
+    fresh-read, duplicate and counter checks. Same-reply updates for a new NPC are reviewed against
+    the proposed creation and merged instead of receiving an update UID/counter. Legacy
+    clear-NO/retry-marker behavior below is unchanged.
   - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).
   Legacy reviewed updates are saved as separate numbered entries with `disable: true` and only
   activated on confirmation (the `disable` field is the kill switch in `world-info.js`); the stem
@@ -135,14 +144,18 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   (max. 50, newest first), with one current row per lorebook/UID; retries and appends update
   the existing row instead of duplicating it. The "History" button opens the history in a **separate window**
   (`window.open` + `document.write`, fallback: large in-app popup on popup blocker); entries
-  can be deactivated (`setRecentEntryDisabled`) or deleted (`deleteRecentEntry` via
+  can be activated/deactivated (`setRecentEntryDisabled`) or deleted (`deleteRecentEntry` via
   `deleteWorldInfoEntry`) there. Both actions clear the entry's retry marker so pending
   responses cannot override the manual decision.
 - **Decision log:** every decision request is recorded in `settings.decisionLog` (max. 50,
   newest first): timestamp, kind (`update`/`test`/`contract`/`contract-merge`), character, sent
   stem + update (plus accepted filtered content for contract reviews), mode/endpoint,
-  raw answer, noul, nouls, confirmed, error. Window via the "Decision log" button (with clear
-  button); `recordDecisionLog` in the legacy and contract review helpers/`testDecisionModel`.
+  raw answer, noul, nouls, confirmed, error, and world/UID metadata for completed reviews. Window
+  via the "Decision log" button (with clear button); `recordDecisionLog` in the legacy and contract
+  review helpers/`testDecisionModel`. Rows preserve the historical model outcome and show the
+  current entry state. Completed NOT CONFIRMED legacy reviews and clear contract rejections offer
+  **Activate anyway** through `activateDecisionLogEntry`; retryable errors are excluded. Recent
+  entry and decision changes refresh an open standalone log window.
 - **Configuration per chat or per character card:** lorebook selection via
   `chat_metadata.characterSaverWorld` (scope `chat`) or
   `extension_settings.characterSaver.characterLorebooks` keyed by `avatar:<file>`

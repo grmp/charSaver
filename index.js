@@ -2117,24 +2117,32 @@ const DECISION_SYSTEM_PROMPT = 'You are a strict decision model for a lorebook (
     + 'Decide whether a proposed update is a relevant extension of the existing character. '
     + 'Answer only with YES or NO.';
 
-// The typed-questions request asks two atomic noul questions (one judgment
+// The typed-questions request asks three atomic noul questions (one judgment
 // each, per decision-model best practice) and confirms only if every answer
 // reaches the threshold. `instructions` reference the state fields by name.
 const DECISION_QUESTIONS = [
     {
         key: 'on_character',
-        instructions: 'Does `proposed_update` concern the character `character` — not a different person, faction, or topic?',
+        instructions: 'Does `proposed_update` contain at least one fact relevant to `character`, including relationships, agreements, or events involving that character?',
         criteria: {
-            true: 'Every statement in `proposed_update` is about the character `character`.',
-            false: 'The update is about a different person, faction, or topic, or about no specific character.',
+            true: 'At least one statement in `proposed_update` directly concerns `character`; other people, factions, objects, or topics may also be involved.',
+            false: 'No statement in `proposed_update` concerns `character`; the update is entirely unrelated to that character.',
         },
     },
     {
         key: 'adds_new_information',
-        instructions: 'Does `proposed_update` state at least one fact about the character that is not already stated or directly implied in `existing_stem`?',
+        instructions: 'Does `proposed_update` state at least one fact about `character` that is not already stated or directly implied in `existing_stem`?',
         criteria: {
-            true: 'At least one statement in `proposed_update` is new information about the character and does not contradict `existing_stem`.',
-            false: 'Every statement in `proposed_update` is already stated or directly implied in `existing_stem`, or contradicts it.',
+            true: 'At least one statement in `proposed_update` adds information about `character` that is not already stated or directly implied in `existing_stem`.',
+            false: 'Every statement in `proposed_update` is already stated or directly implied in `existing_stem`.',
+        },
+    },
+    {
+        key: 'consistent_with_stem',
+        instructions: 'Is `proposed_update` consistent with `existing_stem` rather than contradicting it?',
+        criteria: {
+            true: 'No statement in `proposed_update` contradicts `existing_stem`.',
+            false: 'At least one statement in `proposed_update` contradicts `existing_stem`.',
         },
     },
 ];
@@ -2334,20 +2342,35 @@ function parseDecisionAnswer(content) {
 }
 
 /**
+ * Backticks address fields in structured System One state. The Decisions
+ * compatibility mode uses a labeled string instead, so refer to those sections
+ * in natural language rather than sending unresolvable field references.
+ */
+function decisionTextForMode(text, mode) {
+    if (mode !== 'decisions') return text;
+    return String(text)
+        .replace(/`proposed_update`/g, 'the proposed update')
+        .replace(/`existing_stem`/g, 'the existing character stem')
+        .replace(/`character`/g, 'the named character');
+}
+
+/**
  * Builds the typed-question payload for the Decisions/System One APIs.
- * Two atomic "noul" questions are asked (one judgment each); the update is
+ * Three atomic "noul" questions are asked (one judgment each); the update is
  * confirmed only if every answer reaches the threshold. Both APIs accept
  * `criteria` with `true`/`false` descriptions. System One takes `state` as an
- * object, Decisions (NanoGPT format) as a string with labeled sections; the
- * labels use the same field names the instructions reference.
+ * object, Decisions (NanoGPT format) as a string with labeled sections.
  */
 function buildDecisionsPayload(mode, characterName, existingStem, updateContent) {
     const questions = {};
     for (const question of DECISION_QUESTIONS) {
         questions[question.key] = {
             type: 'noul',
-            instructions: question.instructions,
-            criteria: { true: question.criteria.true, false: question.criteria.false },
+            instructions: decisionTextForMode(question.instructions, mode),
+            criteria: {
+                true: decisionTextForMode(question.criteria.true, mode),
+                false: decisionTextForMode(question.criteria.false, mode),
+            },
         };
     }
     const payload = {
@@ -2478,13 +2501,16 @@ async function sendDecisionRequest(characterName, existingStem, updateContent) {
  * existing character stem. Only an explicit confirmation activates the entry;
  * errors and missing configuration count as "not confirmed".
  */
-async function askDecisionModelDetailed(characterName, existingStem, updateContent) {
+async function askDecisionModelDetailed(characterName, existingStem, updateContent, meta = {}) {
     const logEntry = {
         timestamp: Date.now(),
         kind: 'update',
         characterName,
         stem: existingStem,
         update: updateContent,
+        ...(meta.worldName ? { worldName: meta.worldName } : {}),
+        ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
+        ...(meta.comment ? { comment: meta.comment } : {}),
     };
     if (!getDecisionConnection().baseUrl) {
         console.warn(`[${MODULE_NAME}] Decision model enabled but no base URL is configured`);
@@ -2588,13 +2614,16 @@ function parseContractChatAnswer(content, prepared) {
  * question per atomic fact and require every answer before accepting a subset. */
 function buildContractDecisionsPayload(mode, characterName, existingStem, prepared) {
     const questions = {};
-    for (const candidate of prepared.candidates) {
+    for (const [index, candidate] of prepared.candidates.entries()) {
+        const instructions = mode === 'systemone'
+            ? `Using \`contract_rules\`, should \`candidates[${index}]\` (ID ${candidate.id}) be stored for \`character\`? Judge only this candidate against the complete \`existing_stem\`. Its attribute format is: ${NPC_ATTRIBUTE_CONTRACT[candidate.attribute].format}`
+            : `Using the supplied contract rules, should candidate ${candidate.id} from the candidates JSON be stored for the named character? Judge only this candidate against the complete existing character stem. Its attribute format is: ${NPC_ATTRIBUTE_CONTRACT[candidate.attribute].format}`;
         questions[candidate.id] = {
             type: 'noul',
-            instructions: `Using \`contract_rules\`, should \`${candidate.id}\` from \`candidates\` be stored for \`character\`? Judge it against the complete \`existing_stem\`. Its attribute format is: ${NPC_ATTRIBUTE_CONTRACT[candidate.attribute].format}`,
+            instructions,
             criteria: {
-                true: 'This exact candidate is on-character, new or changed, correctly formatted, and a lasting fact allowed by every applicable contract rule.',
-                false: 'This candidate is redundant, temporary or scene-only, off-character, wrongly categorized or formatted, or violates any Behaviour, Intimacy, change-tracking or Relationship rule.',
+                true: 'This candidate itself states a new or changed, lasting fact about the character, fits its supplied attribute format, and complies with the applicable contract rules. Newly established relationships, agreements, roles, goals, and lasting circumstances count as new or changed; other people, topics, and candidates do not affect this answer.',
+                false: 'This candidate itself is redundant, temporary or scene-only, off-character, wrongly categorized or formatted, or violates an applicable contract rule.',
             },
         };
     }
@@ -2685,13 +2714,16 @@ async function sendContractDecisionRequest(characterName, existingStem, prepared
 
 /** Reviews structured facts before any lorebook write. Only a complete answer
  * can produce content; errors, cancellation and ambiguous answers stay retryable. */
-async function reviewContractPrepared(characterName, existingStem, prepared, processing = null, kind = 'contract') {
+async function reviewContractPrepared(characterName, existingStem, prepared, processing = null, kind = 'contract', meta = {}) {
     const logEntry = {
         timestamp: Date.now(),
         kind,
         characterName,
         stem: existingStem,
         update: prepared.content,
+        ...(meta.worldName ? { worldName: meta.worldName } : {}),
+        ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
+        ...(meta.comment ? { comment: meta.comment } : {}),
     };
     const record = result => {
         recordDecisionLog({ ...logEntry, ...result });
@@ -2849,6 +2881,25 @@ async function testDecisionModel() {
     }
 }
 
+let activeDecisionLogWindow = null;
+
+function refreshOpenDecisionLogWindow() {
+    const win = activeDecisionLogWindow;
+    if (!win || win.closed || !win.document) {
+        activeDecisionLogWindow = null;
+        return;
+    }
+    try {
+        win.document.open();
+        win.document.write(buildDecisionLogDocument(getDecisionLog()));
+        win.document.close();
+        wireDecisionLogContainer(win.document, { win });
+    } catch (error) {
+        activeDecisionLogWindow = null;
+        console.error(`[${MODULE_NAME}] Failed to refresh the Decision Log window:`, error);
+    }
+}
+
 /**
  * Records a captured entry in the recent-entries log (newest first, capped).
  */
@@ -2862,6 +2913,7 @@ function recordRecentEntry(entry) {
         settings.recentEntries.length = MAX_RECENT_ENTRIES;
     }
     saveSettings();
+    refreshOpenDecisionLogWindow();
 }
 
 /**
@@ -2873,6 +2925,7 @@ function updateRecentEntryState(worldName, uid, disabled) {
     if (entry) {
         entry.disabled = !!disabled;
         saveSettings();
+        refreshOpenDecisionLogWindow();
     }
 }
 
@@ -2883,6 +2936,7 @@ function removeRecentEntry(worldName, uid) {
     if (!Array.isArray(settings.recentEntries)) return;
     settings.recentEntries = settings.recentEntries.filter(item => !(item?.worldName === worldName && item?.uid === uid));
     saveSettings();
+    refreshOpenDecisionLogWindow();
 }
 
 /**
@@ -2963,6 +3017,8 @@ details { margin-top: 6px; font-size: 12px; color: #9fa3ad; }
 button { background: #4e5058; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; margin-right: 6px; cursor: pointer; font-size: 12px; }
 button:hover { background: #5d606a; }
 button.danger { background: #7a3030; }
+button.approve { background: #2f6b3e; }
+button:disabled { opacity: 0.55; cursor: wait; }
 input, select { background: #2b2d33; color: #dcddde; border: 1px solid #494c57; border-radius: 4px; padding: 4px 8px; font-size: 12px; }
 .empty { color: #9fa3ad; }
 .toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
@@ -3228,6 +3284,7 @@ function recordDecisionLog(entry) {
         settings.decisionLog.length = MAX_DECISION_LOG_ENTRIES;
     }
     saveSettings();
+    refreshOpenDecisionLogWindow();
 }
 
 /**
@@ -3236,6 +3293,7 @@ function recordDecisionLog(entry) {
 function clearDecisionLog() {
     settings.decisionLog = [];
     saveSettings();
+    refreshOpenDecisionLogWindow();
 }
 
 function decisionSummaryText(entry) {
@@ -3258,7 +3316,22 @@ function renderDecisionLogRows(entries, filters = null) {
     if (!items.length) {
         return `<p class="empty">${entries.length ? 'No log entries match your filter.' : 'No decision requests recorded yet.'}</p>`;
     }
-    return items.map((entry, index) => `
+    return items.map(entry => {
+        const index = entries.indexOf(entry);
+        const recentEntry = entry.worldName && entry.uid !== undefined
+            ? getRecentEntries().find(item => item?.worldName === entry.worldName
+                && String(item?.uid) === String(entry.uid))
+            : null;
+        const currentActive = recentEntry ? !recentEntry.disabled : entry.manualOverride === 'activated';
+        const hasCurrentStatus = !!recentEntry || !!entry.manualOverride;
+        const canActivate = !entry.confirmed && !currentActive && (
+            (entry.kind === 'update' && entry.worldName && entry.uid !== undefined && !entry.error)
+            || (entry.kind === 'contract' && entry.rejected === true && entry.worldName && entry.update)
+        );
+        const currentStatusHtml = hasCurrentStatus
+            ? `<div class="meta">Current entry: <span class="badge char-saver-badge ${currentActive ? 'yes' : 'deactivated'}">${currentActive ? 'ACTIVE' : 'DEACTIVATED'}</span>${entry.uid !== undefined ? ` · uid ${escapeHtml(String(entry.uid))}` : ''}</div>`
+            : '';
+        return `
 <div class="entry char-saver-entry" data-index="${index}">
     <div>
         <span class="badge char-saver-badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
@@ -3266,14 +3339,17 @@ function renderDecisionLogRows(entries, filters = null) {
         <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
     </div>
     <div class="meta">${escapeHtml(decisionSummaryText(entry))}</div>
-    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${entry.noul}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${key} ${value === null ? 'n/a' : value}`).join(' · ')}` : ''}</div>
+    <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${escapeHtml(String(entry.noul))}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${escapeHtml(key)} ${value === null ? 'n/a' : escapeHtml(String(value))}`).join(' · ')}` : ''}</div>
     ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
+    ${currentStatusHtml}
+    ${canActivate ? `<div class="actions char-saver-actions"><button type="button" class="approve char-saver-decision-approve" data-index="${index}">Activate anyway</button></div>` : ''}
     <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
     <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
     ${entry.story ? `<details><summary>Sent story</summary><pre>${escapeHtml(entry.story)}</pre></details>` : ''}
     <details><summary>Sent update</summary><pre>${escapeHtml(entry.update || '')}</pre></details>
     ${entry.acceptedUpdate ? `<details><summary>Accepted update (filtered content)</summary><pre>${escapeHtml(entry.acceptedUpdate)}</pre></details>` : ''}
-</div>`).join('');
+</div>`;
+    }).join('');
 }
 
 /**
@@ -3296,9 +3372,38 @@ function wireDecisionLogContainer(container, options = {}) {
     const clearButton = container.getElementById?.('char-saver-clear-decision-log')
         || container.querySelector?.('.char-saver-clear-decision-log-btn');
 
+    const bindRowButtons = () => {
+        const root = listEl || container;
+        const buttons = typeof root.querySelectorAll === 'function'
+            ? root.querySelectorAll('button.char-saver-decision-approve')
+            : [];
+        for (const button of buttons) {
+            button.addEventListener('click', async () => {
+                const entry = getDecisionLog()[Number(button.dataset.index)];
+                if (!entry) return;
+                button.disabled = true;
+                try {
+                    const activated = await activateDecisionLogEntry(entry);
+                    if (typeof toastr !== 'undefined') {
+                        if (activated && typeof toastr.success === 'function') {
+                            toastr.success(`Activated update entry for ${entry.characterName}.`, MODULE_NAME);
+                        } else if (!activated && typeof toastr.error === 'function') {
+                            toastr.error(`Could not activate the update for ${entry.characterName}; it may have changed or been deleted.`, MODULE_NAME);
+                        }
+                    }
+                } finally {
+                    button.disabled = false;
+                }
+                refreshStatusUi();
+                renderList();
+            });
+        }
+    };
+
     const renderList = () => {
         if (listEl) {
             listEl.innerHTML = renderDecisionLogRows(getDecisionLog(), state);
+            bindRowButtons();
         } else if (win) {
             win.document.open();
             win.document.write(buildDecisionLogDocument(getDecisionLog()));
@@ -3325,6 +3430,7 @@ function wireDecisionLogContainer(container, options = {}) {
             renderList();
         });
     }
+    bindRowButtons();
 }
 
 /**
@@ -3335,6 +3441,7 @@ function openDecisionLogWindow() {
     const html = buildDecisionLogDocument(entries);
     const win = openHtmlWindow('charSaverDecisionLog', html);
     if (!win) {
+        activeDecisionLogWindow = null;
         const hasInteractiveDom = typeof document !== 'undefined' && typeof document.createElement === 'function';
         if (hasInteractiveDom) {
             const wrapper = document.createElement('div');
@@ -3354,6 +3461,7 @@ function openDecisionLogWindow() {
         }
         return null;
     }
+    activeDecisionLogWindow = win;
     wireDecisionLogContainer(win.document, { win });
     return win;
 }
@@ -3928,8 +4036,9 @@ async function createOrUpdateLegacyLorebookEntry(worldName, characterName, updat
 /**
  * Saves an already reviewed contract update. The network review happens
  * outside the world lock; the fresh stem is revalidated before the atomic write.
+ * manualOverride is used only after an explicit Decision Log user action.
  */
-async function saveContractUpdate(worldName, characterName, prepared, processing) {
+async function saveContractUpdate(worldName, characterName, prepared, processing, manualOverride = false) {
     for (let attempt = 0; attempt < 3; attempt++) {
         if (!processing.canProcess()) return { processed: false, saved: false };
         const base = await queueWorldWrite(worldName, async () => {
@@ -3946,12 +4055,24 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
         });
         if (base.cancelled || base.error) return { processed: false, saved: false };
 
-        const review = await reviewContractPrepared(
-            characterName,
-            base.stem,
-            prepared,
-            processing
-        );
+        const acceptedIds = prepared.candidates.map(candidate => candidate.id);
+        const review = manualOverride
+            ? {
+                confirmed: true,
+                retryable: false,
+                rejected: false,
+                acceptedIds,
+                content: buildContractContent(prepared, acceptedIds),
+            }
+            : await reviewContractPrepared(
+                characterName,
+                base.stem,
+                prepared,
+                processing,
+                'contract',
+                { worldName }
+            );
+        if (manualOverride && !review.content) return { processed: false, saved: false };
         if (review.retryable) return { processed: false, saved: false, reason: review.error || 'review failed' };
         if (!review.confirmed) {
             return {
@@ -3979,7 +4100,12 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
                 const activeDuplicate = duplicates.find(match => !match.entry.disable);
                 if (activeDuplicate) {
                     setRetryableUpdate(worldName, activeDuplicate.entry.uid, false);
-                    return { duplicate: true };
+                    return {
+                        duplicate: true,
+                        activeDuplicate: true,
+                        uid: activeDuplicate.entry.uid,
+                        comment: activeDuplicate.entry.comment,
+                    };
                 }
                 if (findCharacterStem(worldData, characterName) !== base.stem) return { stale: true };
                 if (duplicates.length) {
@@ -4083,7 +4209,19 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
             });
             return { processed: true, saved: active, content: finalContent, acceptedCount, totalCount };
         }
-        if (committed.duplicate) return { processed: true, saved: false, duplicate: true, content: finalContent, acceptedCount, totalCount };
+        if (committed.duplicate) {
+            return {
+                processed: true,
+                saved: false,
+                duplicate: true,
+                activeDuplicate: committed.activeDuplicate === true,
+                uid: committed.uid,
+                comment: committed.comment,
+                content: finalContent,
+                acceptedCount,
+                totalCount,
+            };
+        }
         if (committed.saved) {
             recordRecentEntry({
                 worldName,
@@ -4095,12 +4233,59 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
                 content: String(finalContent || ''),
                 disabled: committed.disabled,
             });
-            return { processed: true, saved: true, content: finalContent, acceptedCount, totalCount };
+            return {
+                processed: true,
+                saved: true,
+                uid: committed.uid,
+                comment: committed.comment,
+                disabled: committed.disabled,
+                content: finalContent,
+                acceptedCount,
+                totalCount,
+            };
         }
         return { processed: false, saved: false };
     }
     console.warn(`[${MODULE_NAME}] Contract stem kept changing during review for '${characterName}'; leaving the block for retry`);
     return { processed: false, saved: false };
+}
+
+/**
+ * Applies an explicit manual override from the Decision Log. Retryable errors
+ * are deliberately excluded: only a completed legacy review or a clear
+ * contract rejection can be overridden here.
+ */
+async function activateDecisionLogEntry(entry) {
+    if (!entry || entry.confirmed || !entry.worldName) return false;
+    let result;
+    if ((entry.kind === 'update' || entry.kind === 'contract') && entry.uid !== undefined && !entry.error) {
+        const activated = await setRecentEntryDisabled(entry.worldName, entry.uid, false);
+        if (!activated) return false;
+        result = { uid: entry.uid, comment: entry.comment };
+    } else if (entry.kind === 'contract' && entry.rejected === true) {
+        const prepared = prepareContractUpdate(entry.update);
+        if (!prepared.contract || prepared.retryable || prepared.name !== entry.characterName
+            || !prepared.candidates.length) return false;
+        result = await saveContractUpdate(
+            entry.worldName,
+            entry.characterName,
+            prepared,
+            createProcessingContext(),
+            true
+        );
+        if (!result.processed || (!result.saved && !result.activeDuplicate)) return false;
+    } else {
+        return false;
+    }
+
+    entry.manualOverride = 'activated';
+    entry.manualOverrideTimestamp = Date.now();
+    if (result.uid !== undefined) entry.uid = result.uid;
+    if (result.comment) entry.comment = result.comment;
+    saveSettings();
+    refreshOpenDecisionLogWindow();
+    updateWorldInfoList();
+    return true;
 }
 
 async function processUpdateEntry(worldName, characterName, updateContent, processing) {
@@ -4169,7 +4354,8 @@ async function processDecision(worldName, characterName, saved, updateContent, p
         const decision = await askDecisionModelDetailed(
             characterName,
             findCharacterStem(current.data, characterName),
-            updateContent
+            updateContent,
+            { worldName, uid: saved.uid, comment: saved.comment }
         );
 
         current = await loadCurrent();
@@ -4554,7 +4740,8 @@ async function processMessage(messageId, processing = createProcessingContext(),
                     description,
                     entry.prepared,
                     guardedProcessing,
-                    'contract-merge'
+                    'contract-merge',
+                    { worldName: targetWorld }
                 );
                 if (review.retryable) {
                     mergeFailed = true;
@@ -5102,6 +5289,7 @@ if (typeof globalThis !== 'undefined') {
         buildDecisionLogDocument,
         openDecisionLogWindow,
         activateUpdateEntry,
+        activateDecisionLogEntry,
         validatePlacementSettings,
         refreshPlacementControls,
         refreshStatusUi,
