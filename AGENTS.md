@@ -174,14 +174,18 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
   `{Character} Chat Lorebook YYYY-MM-DD HH:MM`. Rollback deletes only newly created, empty
   books on target change; externally edited books are kept with a warning.
 
-## Roadmap (evident from README & code)
+## Roadmap
 
+Verified done (see README, code and tests):
 - Numbered update entries with persistent counters (`updateEntryCounters`) that are not reused
   even after entries are deleted; both title formats
   (`Update [Name] #N` and legacy `Update #N for [Name]`) count.
-- Flexible delimiters (also non-comment forms), correct handling of
+- Flexible, freely configurable delimiters, including correct handling of
   `<!-- ... end -->` special cases when closing.
-- Extensive regression tests for pause, rollback and concurrency scenarios.
+- Extensive regression tests for pause, rollback and concurrency scenarios
+  (335 tests: `node --test test/*.test.mjs`).
+
+Open tasks are not tracked in this file; please use GitHub issues in `grmp/charSaver`.
 
 ## Development workflow
 
@@ -189,7 +193,8 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
 - **Local structure:** `index.js` (all logic), `index.html` (settings markup, mirrored in
   `renderSettings()` in `index.js` — sync enforced by `test/settings-ui.test.mjs`),
   `style.css` (pure layout styling of the settings, loaded via `manifest.json` `css`/`dark_css`),
-  `manifest.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`.
+  `manifest.json`, `package.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`,
+  `test/ux.test.mjs`, `HANDOFF.md`.
 - **Debugging in SillyTavern:** filter the console for `[CharacterSaver]`; test hooks via
   `globalThis.CharacterSaver` (see export at the end of `index.js`).
 - **Do not introduce new dependencies**; the extension stays plain JS without a build.

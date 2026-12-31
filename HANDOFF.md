@@ -5,7 +5,8 @@
 SillyTavern extension (plain JS, no build) that detects AI-generated NPC blocks between
 configurable delimiters and stores them as lorebook entries.
 Repo: `grmp/charSaver`, branch `main`, files: `index.js`, `index.html`, `style.css`,
-`manifest.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`, `README.md`.
+`manifest.json`, `package.json`, `test/parser.test.mjs`, `test/settings-ui.test.mjs`,
+`test/ux.test.mjs`, `README.md`, `AGENTS.md`, `HANDOFF.md`.
 
 ## Core logic in `index.js`
 
