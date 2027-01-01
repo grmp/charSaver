@@ -2511,6 +2511,7 @@ async function askDecisionModelDetailed(characterName, existingStem, updateConte
         update: updateContent,
         ...(meta.recheck ? { recheck: true } : {}),
         ...(meta.previewStem ? { previewStem: meta.previewStem } : {}),
+        ...(meta.previewTarget ? { previewTarget: meta.previewTarget } : {}),
         ...(meta.worldName ? { worldName: meta.worldName } : {}),
         ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
         ...(meta.comment ? { comment: meta.comment } : {}),
@@ -2540,6 +2541,7 @@ async function askDecisionModelDetailed(characterName, existingStem, updateConte
             noul: result.noul ?? null,
             nouls: result.nouls ?? null,
             confirmed: result.confirmed,
+            rejected,
             ...(error ? { error } : {}),
         });
         return { ...result, rejected, retryable };
@@ -2783,6 +2785,7 @@ async function reviewContractPrepared(characterName, existingStem, prepared, pro
         ...(meta.previewStem ? { totalFacts: prepared.candidates.length } : {}),
         ...(meta.recheck ? { recheck: true } : {}),
         ...(meta.previewStem ? { previewStem: meta.previewStem } : {}),
+        ...(meta.previewTarget ? { previewTarget: meta.previewTarget } : {}),
         ...(meta.worldName ? { worldName: meta.worldName } : {}),
         ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
         ...(meta.comment ? { comment: meta.comment } : {}),
@@ -3102,7 +3105,7 @@ function getRecentEntryReasonInfo(entry) {
         return { label: 'Retry pending', css: 'retry' };
     }
     const matchingDecision = getDecisionLog().find(item =>
-        item && !item.previewStem && item.kind !== 'test'
+        item && (!item.previewStem || item.appliedAt) && item.kind !== 'test'
         && item.characterName === entry.characterName
         && (entry.content ? item.update === entry.content : true));
     if (matchingDecision) {
@@ -3392,6 +3395,7 @@ function renderDecisionLogRows(entries, filters = null) {
             (entry.kind === 'update' && entry.worldName && entry.uid !== undefined && !entry.error)
             || (entry.kind === 'contract' && entry.rejected === true && entry.worldName && entry.update)
         );
+        const canApply = canApplyDecisionPreview(entry);
         const canRecheck = (entry.confirmed || canActivate) && canRecheckDecision(entry);
         const busy = pendingLogActions.has(logActionKey(entry));
         const currentStatusHtml = hasCurrentStatus
@@ -3409,8 +3413,11 @@ function renderDecisionLogRows(entries, filters = null) {
     ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
     ${currentStatusHtml}
     ${entry.recheckedAt ? '<div class="meta">Re-checked · See the newer decision.</div>' : ''}
-    ${entry.previewStem ? `<div class="meta">Preview only · Lorebook unchanged · ${entry.previewStem === 'current' ? 'Current stem excluding this update' : 'Original logged stem'}${!entry.error && entry.acceptedIds ? ` · ${entry.acceptedIds.length}/${entry.totalFacts} facts accepted` : ''}</div>` : ''}
-    ${canActivate || canRecheck ? `<div class="actions char-saver-actions">
+    ${entry.previewStem ? `<div class="meta">${entry.appliedAt ? (entry.confirmed ? 'Applied' : 'Applied · Deactivated') : 'Preview only · Lorebook unchanged'} · ${entry.previewStem === 'current' ? 'Current stem excluding this update' : 'Original logged stem'}${!entry.error && entry.acceptedIds ? ` · ${entry.acceptedIds.length}/${entry.totalFacts} facts accepted` : ''}</div>` : ''}
+    ${entry.previewStem && !entry.previewTarget && !entry.error ? '<div class="meta">No standalone entry linked. Run Re-check on the original confirmation if available.</div>' : ''}
+    ${canApply ? `<div class="meta">${escapeHtml(entry.worldName)} · ${escapeHtml(entry.previewTarget.comment)} · ${entry.confirmed ? 'Keep accepted facts active' : 'Deactivate and keep the original text'}</div>` : ''}
+    ${canActivate || canRecheck || canApply ? `<div class="actions char-saver-actions">
+        ${canApply ? `<button type="button" class="${entry.confirmed ? 'approve' : 'danger'} char-saver-decision-apply" data-index="${index}" ${busy ? 'disabled' : ''}>Übernehmen</button>` : ''}
         ${canRecheck ? `<button type="button" class="char-saver-decision-recheck" data-index="${index}" title="${entry.confirmed ? 'Review the accepted update without changing the lorebook' : 'Review against the current lorebook and apply approved updates'}" ${busy ? 'disabled' : ''}>Re-check</button>` : ''}
         ${canActivate ? `<button type="button" class="approve char-saver-decision-approve" data-index="${index}" ${busy ? 'disabled' : ''}>Activate anyway</button>` : ''}
     </div>` : ''}
@@ -3446,7 +3453,7 @@ function wireDecisionLogContainer(container, options = {}) {
     const bindRowButtons = () => {
         const root = listEl || container;
         if (typeof root.querySelectorAll !== 'function') return;
-        for (const action of ['approve', 'recheck']) {
+        for (const action of ['approve', 'recheck', 'apply']) {
             for (const button of root.querySelectorAll(`button.char-saver-decision-${action}`)) {
                 // Capture the rendered row before newer requests shift the log indices.
                 const entry = getDecisionLog()[Number(button.dataset.index)];
@@ -3459,6 +3466,14 @@ function wireDecisionLogContainer(container, options = {}) {
                     const reviewing = action === 'recheck';
                     if (reviewing) button.textContent = 'Checking…';
                     try {
+                        if (action === 'apply') {
+                            const applied = await applyDecisionPreview(entry);
+                            if (typeof toastr !== 'undefined') {
+                                if (applied) toastr.success?.(entry.confirmed ? 'Re-check applied.' : 'Update deactivated.', MODULE_NAME);
+                                else toastr.warning?.('Could not apply this preview. Check the entry and run Re-check again.', MODULE_NAME);
+                            }
+                            return;
+                        }
                         const outcome = reviewing ? await recheckDecisionLogEntry(entry)
                             : await activateDecisionLogEntry(entry) ? 'active' : 'failed';
                         const name = escapeHtml(entry.characterName);
@@ -4343,7 +4358,7 @@ function logActionKey(entry) {
 }
 
 function canRecheckDecision(entry) {
-    if (entry.previewStem) return false;
+    if (entry.previewStem && !entry.appliedAt) return false;
     if (entry.confirmed) {
         return ['contract', 'contract-merge', 'update'].includes(entry.kind)
             && !!entry.characterName && !!(entry.acceptedUpdate || entry.update) && !entry.error;
@@ -4361,6 +4376,7 @@ async function previewConfirmedDecision(entry, processing) {
     const update = entry.acceptedUpdate || entry.update;
     let stem = entry.stem;
     let previewStem = 'original';
+    let previewTarget;
     // Merged facts are embedded in the creation. Removing that whole entry
     // would also remove the original character description.
     if (worldName && kind !== 'contract-merge') {
@@ -4371,12 +4387,20 @@ async function previewConfirmedDecision(entry, processing) {
                 && (entry.uid === undefined || String(match.entry.uid) === String(entry.uid))
                 && (!entry.identity || match.entry.characterSaverIdentity === entry.identity));
         if (matches?.length === 1) {
-            stem = findCharacterStem(data, characterName, matches[0].entry);
+            const target = matches[0].entry;
+            stem = findCharacterStem(data, characterName, target);
+            if (target.uid != null && isNumberedUpdateCommentForCharacter(target.comment, characterName)
+                && !isRetryableUpdate(worldName, target)) {
+                previewTarget = {
+                    uid: target.uid, comment: target.comment, content: target.content,
+                    disabled: !!target.disable, identity: target.characterSaverIdentity,
+                };
+            }
             previewStem = 'current';
         }
     }
     if (typeof stem !== 'string') return 'failed';
-    const meta = { worldName, recheck: true, previewStem };
+    const meta = { worldName, recheck: true, previewStem, previewTarget };
     let result;
     if (kind === 'update') {
         result = await askDecisionModelDetailed(characterName, stem, update, meta);
@@ -4387,6 +4411,63 @@ async function previewConfirmedDecision(entry, processing) {
         result = await reviewContractPrepared(characterName, stem, prepared, processing, kind, meta);
     }
     return result.retryable ? 'failed' : 'preview';
+}
+
+function canApplyDecisionPreview(entry) {
+    return entry.previewStem === 'current' && !!entry.previewTarget && !!entry.worldName
+        && !entry.error && !entry.retryable && !entry.appliedAt
+        && (entry.kind === 'contract' || entry.kind === 'update')
+        && ((entry.confirmed === true && !entry.rejected)
+            || (entry.confirmed === false && entry.rejected === true));
+}
+
+// Apply only to the standalone update that was excluded from the review.
+// A rejection preserves its full content for subsequent History actions.
+async function applyDecisionPreview(entry) {
+    if (!canApplyDecisionPreview(entry)) return false;
+    const { worldName, characterName, previewTarget: target, confirmed } = entry;
+    const processing = createProcessingContext();
+    return queueWorldWrite(worldName, async () => {
+        if (!processing.canProcess() || !canApplyDecisionPreview(entry)) return false;
+        const data = structuredClone(await loadWorldInfo(worldName));
+        const current = data?.entries?.[target.uid];
+        if (!processing.canProcess() || !getDecisionLog().includes(entry)
+            || !current || current.uid !== target.uid || current.comment !== target.comment
+            || !isNumberedUpdateCommentForCharacter(current.comment, characterName)
+            || current.characterSaverIdentity !== target.identity || current.content !== target.content
+            || normalizeForDuplicateCheck(current.content) !== normalizeForDuplicateCheck(entry.update)
+            || !!current.disable !== target.disabled || isRetryableUpdate(worldName, current)
+            || findCharacterStem(data, characterName, current) !== entry.stem) return false;
+
+        if (entry.kind === 'contract') {
+            const prepared = prepareContractUpdate(entry.update);
+            if (!prepared.contract || prepared.retryable || prepared.name !== characterName
+                || !Array.isArray(entry.acceptedIds) || confirmed !== (entry.acceptedIds.length > 0)
+                || prepared.candidates.length !== entry.totalFacts) return false;
+            if (confirmed) {
+                if (!entry.acceptedUpdate || buildContractContent(prepared, entry.acceptedIds) !== entry.acceptedUpdate) return false;
+                if (entry.acceptedIds.length < prepared.candidates.length) current.content = entry.acceptedUpdate;
+            }
+        }
+        if (confirmed && findDuplicateUpdates(data, characterName, current.content)
+            .some(match => match.entry !== current)) return false;
+        current.disable = !confirmed;
+        if (current.content !== target.content || current.disable !== target.disabled) {
+            await saveWorldInfo(worldName, data, true);
+        }
+        entry.appliedAt = Date.now();
+        entry.uid = current.uid;
+        entry.comment = current.comment;
+        if (target.identity) entry.identity = target.identity;
+        pendingLegacyRechecks.delete(retryableUpdateKey(worldName, current.uid));
+        setRetryableUpdate(worldName, current.uid, false);
+        recordRecentEntry({
+            worldName, characterName, uid: current.uid, kind: 'update', comment: current.comment,
+            content: current.content, preview: previewText(current.content), disabled: current.disable,
+        });
+        updateWorldInfoList();
+        return true;
+    });
 }
 
 async function recheckDecisionLogEntry(entry) {
@@ -5481,6 +5562,7 @@ if (typeof globalThis !== 'undefined') {
         activateUpdateEntry,
         activateDecisionLogEntry,
         recheckDecisionLogEntry,
+        applyDecisionPreview,
         validatePlacementSettings,
         refreshPlacementControls,
         refreshStatusUi,

@@ -4530,3 +4530,106 @@ test('historical, merged and ambiguous confirmations use the logged stem for rea
     }
     assert.equal(env.calls.save, 0);
 });
+
+async function createApplyPreview(scores, legacy = false) {
+    const env = setup({ useDecisionModel: true, decisionConnection: bisonConnection });
+    const text = legacy ? '<npc_update name="Alice">Find her brother.</npc_update>'
+        : contractXml('- Behaviour= Changes the rules.\n- Goals= Find her brother.');
+    env.context.chat.push({ mes: wrap(text, true) });
+    await env.api.processUpdates(0);
+    const original = env.api.getDecisionLog()[0];
+    if (legacy) env.context.__noul = scores;
+    else env.context.__contractNouls = scores;
+    assert.equal(await env.api.recheckDecisionLogEntry(original), 'preview');
+    return { env, preview: env.api.getDecisionLog()[0], text };
+}
+
+test('Übernehmen applies only accepted facts to the same entry once without a new decision', async () => {
+    const { env, preview } = await createApplyPreview({ candidate_0_character_specificity: 0.1 });
+    const uid = preview.previewTarget.uid;
+    const target = env.world.entries[uid];
+    target.order = 234;
+    const before = env.calls.save;
+    const counters = JSON.stringify(env.context.extension_settings.characterSaver.updateEntryCounters);
+    assert.match(env.api.buildDecisionLogDocument([preview]), /Übernehmen/);
+    const button = { dataset: { index: '0' }, addEventListener(type, fn) { this[type] = fn; } };
+    const list = { querySelectorAll: selector => selector === 'button.char-saver-decision-apply' ? [button] : [] };
+    vm.runInContext('wireDecisionLogContainer', env.context)({
+        querySelector: selector => selector === '.char-saver-decision-log-list' ? list : null,
+    });
+    await Promise.all([button.click(), button.click()]);
+    assert.equal(env.calls.save, before + 1);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    assert.equal(Object.keys(env.world.entries).length, 1);
+    const saved = env.world.entries[uid];
+    assert.equal(saved.order, 234);
+    assert.equal(saved.comment, target.comment);
+    assert.equal(saved.disable, false);
+    assert.equal(saved.content, preview.acceptedUpdate);
+    assert.doesNotMatch(saved.content, /Behaviour/);
+    assert.match(saved.content, /Find her brother/);
+    assert.equal(env.api.getRecentEntries().length, 1);
+    assert.equal(env.api.getRecentEntries()[0].content, saved.content);
+    assert.equal(JSON.stringify(env.context.extension_settings.characterSaver.updateEntryCounters), counters);
+    assert.ok(preview.appliedAt);
+    assert.doesNotMatch(list.innerHTML, /Übernehmen/);
+    assert.equal(await env.api.applyDecisionPreview(preview), false);
+    assert.equal(await env.api.recheckDecisionLogEntry(preview), 'preview');
+    assert.equal(env.api.getDecisionLog()[0].totalFacts, 1);
+});
+
+test('applying full rejection deactivates both structured and legacy entries without deleting text', async () => {
+    for (const legacy of [false, true]) {
+        const { env, preview, text } = await createApplyPreview(legacy ? 0.1 : {
+            candidate_0_character_specificity: 0.1, candidate_1_character_specificity: 0.2,
+        }, legacy);
+        const uid = preview.previewTarget.uid;
+        assert.equal(env.world.entries[uid].disable, false);
+        assert.match(env.api.renderDecisionLogRows([preview]), /Deactivate and keep the original text/);
+        assert.equal(await env.api.applyDecisionPreview(preview), true);
+        assert.equal(env.world.entries[uid].content, text);
+        assert.equal(env.world.entries[uid].disable, true);
+        assert.equal(env.api.getRecentEntries()[0].disabled, true);
+        assert.doesNotMatch(env.api.renderDecisionLogRows([preview]), /Übernehmen|Activate anyway/);
+        assert.equal(env.context.__fetchCalls.length, 2);
+    }
+});
+
+test('applying full approval leaves an active entry intact without adding a copy', async () => {
+    const { env, preview } = await createApplyPreview({});
+    const before = JSON.stringify(env.world);
+    const saves = env.calls.save;
+    assert.equal(await env.api.applyDecisionPreview(preview), true);
+    assert.equal(JSON.stringify(env.world), before);
+    assert.equal(env.calls.save, saves);
+});
+
+test('preview application refuses changed targets, new stem facts and ambiguous outcomes', async () => {
+    for (const change of ['content', 'status', 'identity', 'deleted', 'stem', 'error', 'historical']) {
+        const { env, preview } = await createApplyPreview({ candidate_0_quality: 0.2 });
+        const uid = preview.previewTarget.uid;
+        if (change === 'content') env.world.entries[uid].content = 'Manually edited';
+        if (change === 'status') env.world.entries[uid].disable = true;
+        if (change === 'identity') env.world.entries[uid].characterSaverIdentity = 'replacement';
+        if (change === 'deleted') delete env.world.entries[uid];
+        if (change === 'stem') env.world.entries[50] = { uid: 50, comment: 'Character: Alice', content: 'New fact' };
+        if (change === 'error') preview.error = 'Request failed';
+        if (change === 'historical') delete preview.previewTarget;
+        const before = JSON.stringify(env.world);
+        assert.equal(await env.api.applyDecisionPreview(preview), false, change);
+        assert.equal(JSON.stringify(env.world), before);
+        assert.equal(preview.appliedAt, undefined);
+    }
+});
+
+test('a failed preview save keeps the lorebook, history and apply button intact for retry', async () => {
+    const { env, preview } = await createApplyPreview({ candidate_0_quality: 0.2 });
+    const before = JSON.stringify([env.world, env.api.getRecentEntries()]);
+    const save = env.context.saveWorldInfo;
+    env.context.saveWorldInfo = async () => { throw new Error('offline'); };
+    await assert.rejects(env.api.applyDecisionPreview(preview), /offline/);
+    assert.equal(JSON.stringify([env.world, env.api.getRecentEntries()]), before);
+    assert.match(env.api.renderDecisionLogRows([preview]), /Übernehmen/);
+    env.context.saveWorldInfo = save;
+    assert.equal(await env.api.applyDecisionPreview(preview), true);
+});

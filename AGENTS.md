@@ -134,6 +134,9 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     the existing UID, identity, content and manual History changes. On confirmed rows,
     Re-check is read-only and reviews only accepted content against the current stem excluding
     the matched entry, falling back to the original stem for merged or unmatched entries.
+    **Übernehmen** commits a completed preview only to its matched numbered entry after
+    revalidating the target and stem inside the world queue. Full rejection preserves text
+    and disables the entry. Partial approval replaces content in place without a new UID.
     Same-reply updates for a new NPC are reviewed against
     the proposed creation and merged instead of receiving an update UID/counter. Legacy
     clear-NO/retry-marker behavior below is unchanged.
