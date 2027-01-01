@@ -325,10 +325,11 @@ test('decision rejection and partial contract filtering show clear user toasts',
     const env2 = setupUx({
         decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' },
     });
-    env2.context.__fetchResponder = async () => ({
+    env2.context.__fetchResponder = async (url, options) => ({
         ok: true,
         status: 200,
-        json: async () => ({ answers: { candidate_0: { noul: 0.9 }, candidate_1: { noul: 0.1 } } }),
+        json: async () => ({ answers: Object.fromEntries(Object.keys(JSON.parse(options.body).questions)
+            .map(id => [id, { noul: id.startsWith('candidate_0_') ? 0.9 : 0.1 }])) }),
     });
     env2.context.chat.push({ mes: wrap('<npc_update name="Bob" timestamp="2026-05-01T12:00">\n- Trait= Calm\n- Goals= Explore the coast\n</npc_update>', true) });
     await env2.api.processUpdates(0);

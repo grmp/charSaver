@@ -3083,7 +3083,7 @@ test('systemone contract review filters per noul and sends the complete stem at 
     }, { Test: { entries: {
         0: { uid: 0, comment: 'Character: Alice', content: stem, key: ['Alice'] },
     } } });
-    env.context.__contractNouls = { candidate_0: 0.9, candidate_1: 0.2, candidate_2: 0.8 };
+    env.context.__contractNouls = { candidate_0_quality: 0.9, candidate_1_durability: 0.2, candidate_2_novelty: 0.8 };
     const update = contractXml('- Trait= Patient\n- Behaviour= Scene-only panic\n- Goals= Find her brother');
     env.context.chat.push({ mes: `The story establishes lasting facts.\n${wrap(update, true)}` });
     await env.api.processUpdates(0);
@@ -3092,13 +3092,13 @@ test('systemone contract review filters per noul and sends the complete stem at 
     assert.match(saved.content, /- Goals= Find her brother/);
     assert.doesNotMatch(saved.content, /Behaviour|Scene-only panic/);
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
-    assert.deepEqual(Object.keys(body.questions).sort(), ['candidate_0', 'candidate_1', 'candidate_2']);
+    assert.equal(Object.keys(body.questions).length, 12);
     assert.equal(body.state.existing_stem, stem);
     assert.equal(body.state.timestamp, '2025-01-02T03:04');
     assert.equal('story' in body.state, false);
     assert.doesNotMatch(JSON.stringify(body), /The story establishes lasting facts\./);
-    assert.ok(body.questions.candidate_0.criteria.true);
-    assert.ok(body.questions.candidate_0.criteria.false);
+    assert.ok(body.questions.candidate_0_novelty.criteria.true);
+    assert.ok(body.questions.candidate_0_novelty.criteria.false);
 });
 
 test('an overlong contract stem stays retryable without a request or silent truncation', async () => {
@@ -3292,7 +3292,8 @@ test('invalid calendar timestamps, nested elements, and non-finite nouls fail cl
         + '<npc_update name="Bob" timestamp="2025-01-02T03:04">\n- Trait= Bold\n</npc_update>\n</npc_update>';
     assert.equal(env.api.prepareContractUpdate(nested).retryable, true);
     const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Calm'));
-    const parsed = env.api.parseContractDecisionsResponse({ answers: { candidate_0: { noul: 2 } } }, prepared);
+    const parsed = env.api.parseContractDecisionsResponse({ answers: { candidate_0_relevance: { noul: 2 }, candidate_0_quality: { noul: 1 },
+        candidate_0_novelty: { noul: 1 }, candidate_0_durability: { noul: 1 } } }, prepared);
     assert.equal(parsed.retryable, true);
     assert.deepEqual(Array.from(parsed.acceptedIds), []);
 });
@@ -3316,10 +3317,10 @@ test('systemone contract questions reference the exact candidate array entry', (
     const env = setup({ decisionConnection: { baseUrl: 'https://openrouter.ai/api/v1/systemone', model: 'jev-latest', apiKey: 'sk' } });
     const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Calm'));
     const body = env.api.buildContractDecisionsPayload('systemone', 'Alice', 'Existing stem.', prepared);
-    assert.match(body.questions.candidate_0.instructions, /`candidates\[0\]`/);
-    assert.doesNotMatch(body.questions.candidate_0.instructions, /`candidate_0`/);
+    assert.match(body.questions.candidate_0_novelty.instructions, /`candidates\[0\]`/);
+    assert.doesNotMatch(body.questions.candidate_0_novelty.instructions, /`candidate_0`/);
     assert.equal(body.state.candidates[0].id, 'candidate_0');
-    assert.match(body.questions.candidate_0.criteria.true, /agreements/);
+    assert.match(body.questions.candidate_0_novelty.criteria.true, /agreements/);
 });
 
 test('decisions mode uses a labeled string state and filters by candidate noul', async () => {
@@ -3327,7 +3328,7 @@ test('decisions mode uses a labeled string state and filters by candidate noul',
         decisionApiMode: 'decisions',
         decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' },
     });
-    env.context.__contractNouls = { candidate_0: 0.9, candidate_1: 0.1 };
+    env.context.__contractNouls = { candidate_0_relevance: 0.9, candidate_1_quality: 0.1 };
     env.context.chat.push({ mes: wrap(contractXml('- Trait= Patient\n- Behaviour= Temporary panic'), true) });
     await env.api.processUpdates(0);
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
@@ -3337,11 +3338,11 @@ test('decisions mode uses a labeled string state and filters by candidate noul',
     assert.match(body.state, /candidates:/);
     for (const question of Object.values(body.questions)) {
         assert.ok(!question.instructions.includes('`'), question.instructions);
-        assert.match(question.criteria.true, /agreements/);
+        assert.ok(question.criteria.true && question.criteria.false);
     }
-    assert.match(body.questions.candidate_0.instructions, /candidate candidate_0 from the candidates JSON/);
-    assert.match(body.questions.candidate_0.instructions, /the named character/);
-    assert.match(body.questions.candidate_0.instructions, /the complete existing character stem/);
+    assert.match(body.questions.candidate_0_novelty.instructions, /candidate candidate_0 from the candidates JSON/);
+    assert.match(body.questions.candidate_0_novelty.instructions, /the named character/);
+    assert.match(body.questions.candidate_0_novelty.instructions, /the complete existing character stem/);
     const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
     assert.match(saved.content, /- Trait= Patient/);
     assert.doesNotMatch(saved.content, /Behaviour|Temporary panic/);
@@ -3352,7 +3353,7 @@ test('clear contract rejection can be activated from its decision log button', a
         decisionApiMode: 'decisions',
         decisionConnection: { baseUrl: 'https://api.nano-gpt.com/api/v1', model: 'liquid/d1.2', apiKey: 'sk-nano' },
     });
-    env.context.__contractNouls = { candidate_0: 0.03 };
+    env.context.__contractNouls = { candidate_0_durability: 0.03 };
     const content = contractXml(
         '- Background= Signs a lasting contract with the Harbour Guild',
         `name="Kira 'Kiki' Brandt" timestamp="2026-12-30T21:23"`
@@ -4185,4 +4186,131 @@ test('a manual retry click while paused is cancelled and works after unpause', a
     assert.equal(fetches, 2);
     assert.equal(Object.values(env.world.entries).filter(entry => entry.comment === 'Update Alice #1').length, 1);
     assert.equal(env.context.chat[0].mes, '');
+});
+
+const bisonConnection = { baseUrl: 'https://api.neuralwatt.com/v1/systemone', model: 'bison-1' };
+const contractChecks = ['relevance', 'novelty', 'durability', 'quality'];
+
+test('Selin incident with no story: require evidence of lasting impact and reject a scene recap', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    const incident = contractXml('- Background= A customer repeatedly pressed her to join him. Security removed him and she finished her shift.',
+        'name="Selin Aydın" timestamp="2025-07-20T17:11"');
+    env.context.__contractNouls = { candidate_0_durability: 0.3, candidate_0_quality: 0.2 };
+    env.context.chat.push({ mes: wrap(incident, true) });
+    await env.api.processUpdates(0);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.equal(body.model, 'bison-1');
+    assert.equal('story' in body.state, false);
+    assert.match(body.state.contract_rules, /Never infer lasting consequences from missing context/);
+    assert.match(body.state.contract_rules, /Repetition within one encounter or by another person/);
+    assert.match(body.state.candidates[0].attribute_format, /Seriousness alone is insufficient/);
+    assert.match(body.questions.candidate_0_durability.criteria.false, /another person’s behavior/);
+    assert.match(body.questions.candidate_0_quality.criteria.false, /scene recap/);
+    assert.deepEqual(Object.keys(body.questions), contractChecks.map(check => 'candidate_0_' + check));
+    for (const question of Object.values(body.questions)) {
+        assert.match(question.instructions, /`candidates\[0\]` \(ID candidate_0\)/);
+        assert.ok(question.criteria.true && question.criteria.false);
+    }
+    const log = env.context.extension_settings.characterSaver.decisionLog[0];
+    assert.equal(log.rejected, true);
+    assert.equal(log.nouls.candidate_0_durability, 0.3);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes.trim(), '');
+    const messages = env.api.buildContractDecisionMessages('Selin Aydın', '', env.api.prepareContractUpdate(incident));
+    assert.match(messages[0].content, /missing context/);
+    assert.match(messages[1].content, /Seriousness alone is insufficient/);
+});
+
+test('each check independently vetoes a fact below 0.5, missing scores block the entire review', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml('- Background= Former soldier\n- Trait= Patient'));
+    for (const check of contractChecks) {
+        const answers = Object.fromEntries(prepared.candidates.flatMap(({ id }) =>
+            contractChecks.map(key => [id + '_' + key, { noul: 0.5 }])));
+        const parse = () => env.api.parseContractDecisionsResponse({ answers }, prepared);
+        assert.deepEqual([...parse().acceptedIds], ['candidate_0', 'candidate_1']);
+        const key = 'candidate_0_' + check;
+        answers[key].noul = 0.499;
+        assert.deepEqual([...parse().acceptedIds], ['candidate_1']);
+        assert.equal(parse().noul, 0.5);
+        delete answers[key];
+        assert.equal(parse().retryable, true);
+        assert.deepEqual([...parse().acceptedIds], []);
+    }
+});
+
+test('Bison splits 17 facts at 64 questions and never commits an incomplete second batch', async () => {
+    for (const incomplete of [false, true]) {
+        const env = setup({ decisionConnection: bisonConnection });
+        const original = wrap(contractXml('- Relationships=\n' + Array.from({ length: 17 },
+            (_, i) => '  - Friend' + i + '= role=friend').join('\n')), true);
+        env.context.chat.push({ mes: original });
+        env.context.__fetchResponder = async (url, options) => {
+            const ids = Object.keys(JSON.parse(options.body).questions);
+            const answers = Object.fromEntries(ids.map(id => [id, { noul: 0.8 }]));
+            if (incomplete) delete answers.candidate_16_quality;
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+        };
+        await env.api.processUpdates(0);
+        const requests = env.context.__fetchCalls.map(call => JSON.parse(call.options.body));
+        assert.deepEqual(requests.map(body => Object.keys(body.questions).length), [64, 4]);
+        assert.equal(requests[1].state.candidates[0].id, 'candidate_16');
+        for (const question of Object.values(requests[1].questions)) {
+            assert.match(question.instructions, /`candidates\[0\]` \(ID candidate_16\)/);
+        }
+        assert.equal(env.calls.save, incomplete ? 0 : 1);
+        assert.equal(env.context.chat[0].mes.trim(), incomplete ? original.trim() : '');
+        if (!incomplete) assert.match(Object.values(env.world.entries)[0].content, /Friend16/);
+    }
+});
+
+test('Bison keeps endpoint, key, model and threshold together across a settings change', async () => {
+    const env = setup({ decisionConnection: { ...bisonConnection, apiKey: 'mock-first' } });
+    const prepared = env.api.prepareContractUpdate(contractXml('- Relationships=\n' +
+        Array.from({ length: 17 }, (_, i) => '  - Friend' + i + '= role=friend').join('\n')));
+    env.context.__fetchResponder = async (url, options) => {
+        vm.runInContext(`settings.decisionConnection = { baseUrl: 'https://other.example', model: 'other', apiKey: 'mock-second' };
+            settings.decisionNoulThreshold = 0.95;`, env.context);
+        const ids = Object.keys(JSON.parse(options.body).questions);
+        return { ok: true, json: async () => ({ answers: Object.fromEntries(ids.map(id =>
+            [id, { type: 'noul', noul: 0.6, confidence: 0.1 }])) }) };
+    };
+    const result = await env.api.sendContractDecisionRequest('Alice', '', prepared);
+    assert.equal(result.acceptedIds.length, 17);
+    assert.equal(result.threshold, 0.5);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    for (const { url, options } of env.context.__fetchCalls) {
+        assert.equal(url, bisonConnection.baseUrl);
+        assert.equal(options.headers.Authorization, 'Bearer mock-first');
+        assert.equal(JSON.parse(options.body).model, 'bison-1');
+    }
+});
+
+test('Bison HTTP 400 preserves the provider token limit detail and keeps the original block', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    env.context.__fetchResponder = async () => ({
+        ok: false, status: 400, json: async () => ({ detail: 'limit of 65536 tokens per question; nothing is truncated' }),
+    });
+    const original = wrap(contractXml('- Trait= Calm'), true);
+    env.context.chat.push({ mes: original });
+    await env.api.processUpdates(0);
+    const log = env.context.extension_settings.characterSaver.decisionLog[0];
+    assert.match(log.error, /HTTP 400.*65536 tokens/);
+    assert.equal(log.retryable, true);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes, original);
+});
+
+test('Bison treats unknown IDs and mismatched answer types as retryable', () => {
+    const env = setup();
+    const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Patient'));
+    const answers = Object.fromEntries(contractChecks.map(key => ['candidate_0_' + key, { type: 'noul', noul: 1 }]));
+    for (const invalid of [
+        { ...answers, candidate_1_quality: { type: 'noul', noul: 1 } },
+        { ...answers, candidate_0_quality: { type: 'choice', noul: 1 } },
+    ]) {
+        const result = env.api.parseContractDecisionsResponse({ answers: invalid }, prepared);
+        assert.equal(result.retryable, true);
+        assert.equal(result.acceptedIds.length, 0);
+    }
 });
