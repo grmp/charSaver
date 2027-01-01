@@ -131,7 +131,10 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     the Decision Log explicitly saves the complete valid candidate content through the normal
     fresh-read, duplicate and counter checks. **Re-check** on a clear rejection requests a new
     decision against the fresh stem and saves only approved facts. Legacy re-checks guard
-    the existing UID, identity, content and manual History changes. Same-reply updates for a new NPC are reviewed against
+    the existing UID, identity, content and manual History changes. On confirmed rows,
+    Re-check is read-only and reviews only accepted content against the current stem excluding
+    the matched entry, falling back to the original stem for merged or unmatched entries.
+    Same-reply updates for a new NPC are reviewed against
     the proposed creation and merged instead of receiving an update UID/counter. Legacy
     clear-NO/retry-marker behavior below is unchanged.
   - The old `decisionProfileId` setting is migrated on load (base URL + model; key not readable).

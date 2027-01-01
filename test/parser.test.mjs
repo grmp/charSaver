@@ -4341,7 +4341,9 @@ test('Re-check button follows the rendered rejection after index shifts and appl
     assert.doesNotMatch(saved.content, /Calm/);
     assert.equal(env.api.getDecisionLog()[0].recheck, true);
     assert.ok(original.recheckedAt);
-    assert.doesNotMatch(list.innerHTML, /char-saver-decision-recheck|char-saver-decision-approve/);
+    assert.doesNotMatch(list.innerHTML, /char-saver-decision-approve/);
+    assert.equal(list.innerHTML.match(/char-saver-decision-recheck/g).length, 1, 'new confirmation allows a preview');
+    assert.doesNotMatch(env.api.renderDecisionLogRows([original]), /char-saver-decision-recheck/);
     assert.equal(env.context.chat[0].mes, '');
 });
 
@@ -4452,4 +4454,79 @@ test('Decisions keeps a time-limited personal goal at 0.5 while filtering out an
     const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
     assert.match(saved.content, /Find her brother/);
     assert.doesNotMatch(saved.content, /Behaviour/);
+});
+
+test('confirmed Celeste button previews five checks per accepted fact without self-comparison or writes', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    const update = contractXml('- Behaviour= Changes announced stakes.\n- Goals= Run the pairing round.\n- Trait= Patient',
+        'name="Celeste Arendt" timestamp="2025-07-21T22:08"');
+    env.context.__contractNouls = { candidate_2_quality: 0.1 };
+    env.context.chat.push({ mes: wrap(update, true) });
+    await env.api.processUpdates(0);
+    const original = env.api.getDecisionLog()[0];
+    assert.equal(original.confirmed, true);
+    assert.equal(original.uid, undefined);
+    const html = env.api.buildDecisionLogDocument([original]);
+    assert.match(html, /char-saver-decision-recheck/);
+    assert.doesNotMatch(html, /Activate anyway/);
+    env.world.entries[99] = { uid: 99, comment: 'Character: Celeste Arendt', content: 'Current character facts.' };
+    const before = JSON.stringify(env.world);
+    const saves = env.calls.save;
+    const history = JSON.stringify(env.api.getRecentEntries());
+    const button = { dataset: { index: '0' }, addEventListener(type, fn) { this[type] = fn; } };
+    const list = { querySelectorAll: selector => selector === 'button.char-saver-decision-recheck' ? [button] : [] };
+    vm.runInContext('wireDecisionLogContainer', env.context)({
+        querySelector: selector => selector === '#char-saver-decision-log' ? list : null,
+    });
+    env.context.__contractNouls = { candidate_0_character_specificity: 0.1, candidate_1_character_specificity: 0.2 };
+    await Promise.all([button.click(), button.click()]);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    const body = JSON.parse(env.context.__fetchCalls[1].options.body);
+    assert.equal(body.state.existing_stem, 'Current character facts.');
+    assert.equal(Object.keys(body.questions).length, 10);
+    assert.doesNotMatch(JSON.stringify(body), /Patient/);
+    const preview = env.api.getDecisionLog()[0];
+    assert.equal(preview.previewStem, 'current');
+    assert.equal(preview.rejected, true);
+    assert.match(list.innerHTML, /0\/2 facts accepted/);
+    assert.doesNotMatch(env.api.renderDecisionLogRows([preview]), /Activate anyway|char-saver-decision-recheck/);
+    assert.equal(await env.api.activateDecisionLogEntry(preview), false);
+    assert.equal(original.confirmed, true);
+    assert.equal(env.calls.save, saves);
+    assert.equal(JSON.stringify(env.world), before);
+    assert.equal(JSON.stringify(env.api.getRecentEntries()), history);
+    env.context.__contractNouls = { candidate_1_character_specificity: 0.2 };
+    assert.equal(await env.api.recheckDecisionLogEntry(original), 'preview');
+    assert.match(env.api.renderDecisionLogRows([env.api.getDecisionLog()[0]]), /1\/2 facts accepted/);
+    assert.equal(JSON.stringify(env.world), before);
+});
+
+test('confirmed legacy update preview excludes its own UID without deactivating it', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: bisonConnection });
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">A lasting fact.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const entry = env.api.getDecisionLog()[0];
+    assert.equal(entry.confirmed, true);
+    env.context.__noul = 0.1;
+    const before = JSON.stringify(env.world);
+    assert.equal(await env.api.recheckDecisionLogEntry(entry), 'preview');
+    const preview = env.api.getDecisionLog()[0];
+    assert.equal(preview.stem, '');
+    assert.equal(preview.confirmed, false);
+    assert.equal(preview.previewStem, 'current');
+    assert.equal(JSON.stringify(env.world), before);
+});
+
+test('historical, merged and ambiguous confirmations use the logged stem for read-only review', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    const update = contractXml('- Trait= Patient');
+    for (const uid of [1, 2]) env.world.entries[uid] = { uid, comment: 'Update Alice #' + uid, content: update };
+    for (const source of [{ kind: 'contract' }, { kind: 'contract-merge', worldName: 'Test' }, { kind: 'contract', worldName: 'Test' }]) {
+        const entry = { ...source, confirmed: true, characterName: 'Alice', stem: 'Original stem', acceptedUpdate: update };
+        assert.equal(await env.api.recheckDecisionLogEntry(entry), 'preview');
+        const preview = env.api.getDecisionLog()[0];
+        assert.equal(preview.stem, entry.stem);
+        assert.match(env.api.renderDecisionLogRows([preview]), /Original logged stem/);
+    }
+    assert.equal(env.calls.save, 0);
 });
