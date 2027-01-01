@@ -4314,3 +4314,89 @@ test('Bison treats unknown IDs and mismatched answer types as retryable', () => 
         assert.equal(result.acceptedIds.length, 0);
     }
 });
+
+test('Re-check button follows the rendered rejection after index shifts and applies only approved facts once', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    env.context.__noul = 0.1;
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Calm\n- Goals= Find her brother'), true) });
+    await env.api.processUpdates(0);
+    const original = env.api.getDecisionLog()[0];
+    assert.match(env.api.buildDecisionLogDocument([original]), /char-saver-decision-recheck/);
+    const button = { dataset: { index: '0' }, addEventListener(type, handler) { this[type] = handler; } };
+    const list = { querySelectorAll: selector => selector === 'button.char-saver-decision-recheck' ? [button] : [] };
+    vm.runInContext('wireDecisionLogContainer', env.context)({
+        querySelector: selector => selector === '.char-saver-decision-log-list' ? list : null,
+    });
+    env.api.recordDecisionLog({ kind: 'test', characterName: 'Different NPC', confirmed: true });
+    env.world.entries[0] = { uid: 0, comment: 'Character: Alice', content: 'Fresh stem', key: ['Alice'] };
+    env.context.__noul = 0.9;
+    env.context.__contractNouls = { candidate_0_quality: 0.2 };
+    await Promise.all([button.click(), button.click()]);
+    assert.equal(env.context.__fetchCalls.length, 2);
+    const body = JSON.parse(env.context.__fetchCalls[1].options.body);
+    assert.equal(body.state.existing_stem, 'Fresh stem');
+    assert.equal('story' in body.state, false);
+    const saved = env.world.entries[original.uid];
+    assert.match(saved.content, /Find her brother/);
+    assert.doesNotMatch(saved.content, /Calm/);
+    assert.equal(env.api.getDecisionLog()[0].recheck, true);
+    assert.ok(original.recheckedAt);
+    assert.doesNotMatch(list.innerHTML, /char-saver-decision-recheck|char-saver-decision-approve/);
+    assert.equal(env.context.chat[0].mes, '');
+});
+
+test('failed Re-check stays actionable and a fresh rejection moves actions to the newest decision', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    env.context.__noul = 0.1;
+    env.context.chat.push({ mes: wrap(contractXml('- Trait= Patient'), true) });
+    await env.api.processUpdates(0);
+    const original = env.api.getDecisionLog()[0];
+    env.context.__fetchResponder = async () => { throw new Error('offline'); };
+    assert.equal(await env.api.recheckDecisionLogEntry(original), 'failed');
+    assert.match(env.api.renderDecisionLogRows([original]), /char-saver-decision-recheck/);
+    env.context.__fetchResponder = null;
+    assert.equal(await env.api.recheckDecisionLogEntry(original), 'rejected');
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.api.getDecisionLog()[0].rejected, true);
+    assert.equal(env.api.renderDecisionLogRows(env.api.getDecisionLog()).match(/char-saver-decision-recheck/g).length, 1);
+    assert.equal(await env.api.activateDecisionLogEntry(original), false);
+});
+
+test('legacy Re-check activates the same UID and respects a concurrent History decision', async () => {
+    for (const manual of [false, true]) {
+        const env = setup({ useDecisionModel: true, decisionConnection: bisonConnection });
+        env.context.__noul = 0.1;
+        env.context.chat.push({ mes: wrap('<npc_update name="Alice">A lasting fact.</npc_update>', true) });
+        await env.api.processUpdates(0);
+        const original = env.api.getDecisionLog()[0];
+        assert.match(env.api.renderDecisionLogRows([original]), /char-saver-decision-recheck/);
+        const started = deferred(), release = deferred();
+        env.context.__fetchResponder = async (url, options) => {
+            started.resolve();
+            await release.promise;
+            return { ok: true, json: async () => ({ answers: Object.fromEntries(
+                Object.keys(JSON.parse(options.body).questions).map(id => [id, { noul: 0.9 }])) }) };
+        };
+        const pending = env.api.recheckDecisionLogEntry(original);
+        await started.promise;
+        if (manual) await env.api.setRecentEntryDisabled('Test', original.uid, true);
+        release.resolve();
+        assert.equal(await pending, manual ? 'failed' : 'active');
+        assert.equal(env.world.entries[original.uid].disable, manual);
+        assert.equal(Object.keys(env.world.entries).length, 1);
+        assert.equal(env.api.getRecentEntries()[0].disabled, manual);
+    }
+});
+
+test('legacy Re-check refuses a reused UID before requesting a decision', async () => {
+    const env = setup({ useDecisionModel: true, decisionConnection: bisonConnection });
+    env.context.__noul = 0.1;
+    env.context.chat.push({ mes: wrap('<npc_update name="Alice">A lasting fact.</npc_update>', true) });
+    await env.api.processUpdates(0);
+    const original = env.api.getDecisionLog()[0];
+    assert.ok(original.identity);
+    env.world.entries[original.uid].characterSaverIdentity = 'replacement';
+    assert.equal(await env.api.recheckDecisionLogEntry(original), 'failed');
+    assert.equal(env.context.__fetchCalls.length, 1);
+    assert.equal(env.world.entries[original.uid].disable, true);
+});

@@ -2505,16 +2505,18 @@ async function askDecisionModelDetailed(characterName, existingStem, updateConte
     const logEntry = {
         timestamp: Date.now(),
         kind: 'update',
+        ...(meta.identity ? { identity: meta.identity } : {}),
         characterName,
         stem: existingStem,
         update: updateContent,
+        ...(meta.recheck ? { recheck: true } : {}),
         ...(meta.worldName ? { worldName: meta.worldName } : {}),
         ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
         ...(meta.comment ? { comment: meta.comment } : {}),
     };
     if (!getDecisionConnection().baseUrl) {
         console.warn(`[${MODULE_NAME}] Decision model enabled but no base URL is configured`);
-        if (typeof toastr !== 'undefined') {
+        if (!meta.recheck && typeof toastr !== 'undefined') {
             toastr.warning('Decision model is enabled but no connection is configured (set Base URL, Model, API key). The update block stays in the message for retry.', MODULE_NAME);
         }
         recordDecisionLog({ ...logEntry, mode: null, url: null, raw: '', confirmed: false, error: 'No decision connection configured (base URL missing)' });
@@ -2543,7 +2545,7 @@ async function askDecisionModelDetailed(characterName, existingStem, updateConte
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Decision model request failed: ${message}`, error);
-        if (typeof toastr !== 'undefined') {
+        if (!meta.recheck && typeof toastr !== 'undefined') {
             toastr.warning(`The decision model request failed (${escapeHtml(message)}). The update block stays in the message for retry.`, MODULE_NAME);
         }
         const endpoint = resolveDecisionEndpoint();
@@ -2772,6 +2774,7 @@ async function reviewContractPrepared(characterName, existingStem, prepared, pro
         characterName,
         stem: existingStem,
         update: prepared.content,
+        ...(meta.recheck ? { recheck: true } : {}),
         ...(meta.worldName ? { worldName: meta.worldName } : {}),
         ...(meta.uid !== undefined ? { uid: meta.uid } : {}),
         ...(meta.comment ? { comment: meta.comment } : {}),
@@ -2783,15 +2786,15 @@ async function reviewContractPrepared(characterName, existingStem, prepared, pro
     if (!getDecisionConnection().baseUrl) {
         const error = 'No decision connection configured; the contract update was not saved and stays for retry.';
         console.warn(`[${MODULE_NAME}] ${error}`);
-        if (typeof toastr !== 'undefined') toastr.warning(error, MODULE_NAME);
+        if (!meta.recheck && typeof toastr !== 'undefined') toastr.warning(error, MODULE_NAME);
         return record({ confirmed: false, rejected: false, retryable: true, mode: null, url: null, raw: '', error });
     }
 
     const fullStem = String(existingStem || '');
     const stemForPrompt = fullStem;
     if (fullStem.length > MAX_STEM_PROMPT_CHARS) {
-        const error = `Character stem exceeds the ${MAX_STEM_PROMPT_CHARS}-character decision prompt cap; the contract update was not saved and stays for retry. Shorten the stem, then click Retry open blocks.`;
-        if (typeof toastr !== 'undefined') toastr.warning(error, MODULE_NAME);
+        const error = `Character stem exceeds the ${MAX_STEM_PROMPT_CHARS}-character decision prompt cap; the contract update was not saved and stays for retry. Shorten the stem, then click ${meta.recheck ? 'Re-check' : 'Retry open blocks'}.`;
+        if (!meta.recheck && typeof toastr !== 'undefined') toastr.warning(error, MODULE_NAME);
         const endpoint = resolveDecisionEndpoint();
         return record({ confirmed: false, rejected: false, retryable: true, mode: endpoint.mode, url: endpoint.url, raw: '', error });
     }
@@ -2822,7 +2825,7 @@ async function reviewContractPrepared(characterName, existingStem, prepared, pro
     } catch (error) {
         const message = formatDecisionError(error);
         console.error(`[${MODULE_NAME}] Contract decision request failed: ${message}`, error);
-        if (typeof toastr !== 'undefined') {
+        if (!meta.recheck && typeof toastr !== 'undefined') {
             toastr.warning(`The contract decision request failed (${escapeHtml(message)}). The update block stays in the message for retry.`, MODULE_NAME);
         }
         return record({
@@ -2994,15 +2997,16 @@ function removeRecentEntry(worldName, uid) {
  * Deactivates or activates a lorebook entry directly (kill switch semantics:
  * toggle `disable` and save).
  */
-async function setRecentEntryDisabled(worldName, uid, disabled) {
+async function setRecentEntryDisabled(worldName, uid, disabled, guard = null) {
     return queueWorldWrite(worldName, async () => {
         try {
             const worldData = structuredClone(await loadWorldInfo(worldName));
             const entry = worldData?.entries?.[uid];
-            if (!entry) return false;
+            if (!entry || (guard && !guard(entry, worldData))) return false;
             entry.disable = !!disabled;
             await saveWorldInfo(worldName, worldData, true);
             setRetryableUpdate(worldName, uid, false);
+            if (!guard) pendingLegacyRechecks.delete(retryableUpdateKey(worldName, uid));
             updateRecentEntryState(worldName, uid, entry.disable);
             updateWorldInfoList();
             console.log(`[${MODULE_NAME}] Entry ${uid} in '${worldName}' ${entry.disable ? 'deactivated' : 'activated'}`);
@@ -3026,6 +3030,7 @@ async function deleteRecentEntry(worldName, uid) {
             if (!deleted) return false;
             await saveWorldInfo(worldName, worldData, true);
             setRetryableUpdate(worldName, uid, false);
+            pendingLegacyRechecks.delete(retryableUpdateKey(worldName, uid));
             removeRecentEntry(worldName, uid);
             updateWorldInfoList();
             console.log(`[${MODULE_NAME}] Deleted entry ${uid} from '${worldName}'`);
@@ -3375,10 +3380,11 @@ function renderDecisionLogRows(entries, filters = null) {
             : null;
         const currentActive = recentEntry ? !recentEntry.disabled : entry.manualOverride === 'activated';
         const hasCurrentStatus = !!recentEntry || !!entry.manualOverride;
-        const canActivate = !entry.confirmed && !currentActive && (
+        const canActivate = !entry.recheckedAt && !entry.confirmed && !currentActive && (
             (entry.kind === 'update' && entry.worldName && entry.uid !== undefined && !entry.error)
             || (entry.kind === 'contract' && entry.rejected === true && entry.worldName && entry.update)
         );
+        const busy = pendingLogActions.has(logActionKey(entry));
         const currentStatusHtml = hasCurrentStatus
             ? `<div class="meta">Current entry: <span class="badge char-saver-badge ${currentActive ? 'yes' : 'deactivated'}">${currentActive ? 'ACTIVE' : 'DEACTIVATED'}</span>${entry.uid !== undefined ? ` · uid ${escapeHtml(String(entry.uid))}` : ''}</div>`
             : '';
@@ -3387,13 +3393,17 @@ function renderDecisionLogRows(entries, filters = null) {
     <div>
         <span class="badge char-saver-badge ${entry.confirmed ? 'yes' : 'no'}">${escapeHtml(entry.confirmed ? 'CONFIRMED' : 'NOT CONFIRMED')}</span>
         <b>${escapeHtml(entry.characterName || '')}</b>
-        <span class="meta">${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
+        <span class="meta">${entry.recheck ? 'Re-check · ' : ''}${escapeHtml(entry.kind || 'update')} · ${escapeHtml(entry.mode || '')} · ${escapeHtml(formatLogTime(entry.timestamp))}</span>
     </div>
     <div class="meta">${escapeHtml(decisionSummaryText(entry))}</div>
     <div class="meta">Endpoint: ${escapeHtml(entry.url || '')}${typeof entry.noul === 'number' ? ` · noul ${escapeHtml(String(entry.noul))}` : ''}${entry.nouls ? ` · ${Object.entries(entry.nouls).map(([key, value]) => `${escapeHtml(key)} ${value === null ? 'n/a' : escapeHtml(String(value))}`).join(' · ')}` : ''}</div>
     ${entry.error ? `<div class="meta">Error: ${escapeHtml(entry.error)}</div>` : ''}
     ${currentStatusHtml}
-    ${canActivate ? `<div class="actions char-saver-actions"><button type="button" class="approve char-saver-decision-approve" data-index="${index}">Activate anyway</button></div>` : ''}
+    ${entry.recheckedAt ? '<div class="meta">Re-checked · See the newer decision.</div>' : ''}
+    ${canActivate ? `<div class="actions char-saver-actions">
+        ${canRecheckDecision(entry) ? `<button type="button" class="char-saver-decision-recheck" data-index="${index}" title="Review against the current lorebook and apply approved updates" ${busy ? 'disabled' : ''}>Re-check</button>` : ''}
+        <button type="button" class="approve char-saver-decision-approve" data-index="${index}" ${busy ? 'disabled' : ''}>Activate anyway</button>
+    </div>` : ''}
     <details><summary>Raw answer</summary><pre>${escapeHtml(entry.raw || '')}</pre></details>
     <details><summary>Sent stem (existing character)</summary><pre>${escapeHtml(entry.stem || '(none)')}</pre></details>
     ${entry.story ? `<details><summary>Sent story</summary><pre>${escapeHtml(entry.story)}</pre></details>` : ''}
@@ -3425,29 +3435,41 @@ function wireDecisionLogContainer(container, options = {}) {
 
     const bindRowButtons = () => {
         const root = listEl || container;
-        const buttons = typeof root.querySelectorAll === 'function'
-            ? root.querySelectorAll('button.char-saver-decision-approve')
-            : [];
-        for (const button of buttons) {
-            button.addEventListener('click', async () => {
+        if (typeof root.querySelectorAll !== 'function') return;
+        for (const action of ['approve', 'recheck']) {
+            for (const button of root.querySelectorAll(`button.char-saver-decision-${action}`)) {
+                // Capture the rendered row before newer requests shift the log indices.
                 const entry = getDecisionLog()[Number(button.dataset.index)];
-                if (!entry) return;
-                button.disabled = true;
-                try {
-                    const activated = await activateDecisionLogEntry(entry);
-                    if (typeof toastr !== 'undefined') {
-                        if (activated && typeof toastr.success === 'function') {
-                            toastr.success(`Activated update entry for ${entry.characterName}.`, MODULE_NAME);
-                        } else if (!activated && typeof toastr.error === 'function') {
-                            toastr.error(`Could not activate the update for ${entry.characterName}; it may have changed or been deleted.`, MODULE_NAME);
+                button.addEventListener('click', async () => {
+                    if (!entry || !getDecisionLog().includes(entry) || entry.recheckedAt) return;
+                    const key = logActionKey(entry);
+                    if (pendingLogActions.has(key)) return;
+                    pendingLogActions.add(key);
+                    button.disabled = true;
+                    const reviewing = action === 'recheck';
+                    if (reviewing) button.textContent = 'Checking…';
+                    try {
+                        const outcome = reviewing ? await recheckDecisionLogEntry(entry)
+                            : await activateDecisionLogEntry(entry) ? 'active' : 'failed';
+                        const name = escapeHtml(entry.characterName);
+                        if (typeof toastr !== 'undefined') {
+                            if (outcome === 'active') toastr.success?.(`Activated update entry for ${name}.`, MODULE_NAME);
+                            else if (outcome === 'rejected') toastr.info?.(`Re-check rejected the update for ${name}.`, MODULE_NAME);
+                            else toastr.warning?.(`Could not apply the update for ${name}. Check the Decision Log and lorebook.`, MODULE_NAME);
                         }
+                    } catch (error) {
+                        console.error(`[${MODULE_NAME}] Decision Log action failed:`, error);
+                        if (typeof toastr !== 'undefined') toastr.error?.('Decision Log action failed.', MODULE_NAME);
+                    } finally {
+                        pendingLogActions.delete(key);
+                        button.disabled = false;
+                        if (reviewing) button.textContent = 'Re-check';
+                        refreshStatusUi();
+                        if (!win) renderList();
+                        refreshOpenDecisionLogWindow();
                     }
-                } finally {
-                    button.disabled = false;
-                }
-                refreshStatusUi();
-                renderList();
-            });
+                });
+            }
         }
     };
 
@@ -4121,7 +4143,7 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
                 prepared,
                 processing,
                 'contract',
-                { worldName }
+                { worldName, recheck: processing.recheck }
             );
         if (manualOverride && !review.content) return { processed: false, saved: false };
         if (review.retryable) return { processed: false, saved: false, reason: review.error || 'review failed' };
@@ -4301,13 +4323,77 @@ async function saveContractUpdate(worldName, characterName, prepared, processing
     return { processed: false, saved: false };
 }
 
+const pendingLogActions = new Set();
+const pendingLegacyRechecks = new Set();
+
+function logActionKey(entry) {
+    return JSON.stringify([entry.worldName, entry.characterName, entry.update]);
+}
+
+function canRecheckDecision(entry) {
+    if (!entry.worldName || !entry.update || entry.confirmed || entry.error || entry.retryable
+        || entry.manualOverride || entry.recheckedAt) return false;
+    return entry.kind === 'contract' ? entry.rejected === true && entry.uid === undefined
+        : entry.kind === 'update' && entry.uid !== undefined && !!entry.comment;
+}
+
+async function recheckDecisionLogEntry(entry) {
+    const processing = { ...createProcessingContext(), recheck: true };
+    if (!canRecheckDecision(entry) || !processing.canProcess()) return 'failed';
+    const { worldName, characterName, update, uid, comment } = entry;
+    let outcome;
+    if (entry.kind === 'contract') {
+        const prepared = prepareContractUpdate(update);
+        if (!prepared.contract || prepared.retryable || prepared.name !== characterName
+            || !prepared.candidates.length) return 'failed';
+        const result = await saveContractUpdate(worldName, characterName, prepared, processing);
+        if (result.rejected) outcome = 'rejected';
+        else if (result.saved || result.activeDuplicate) {
+            outcome = 'active';
+            if (result.uid !== undefined) entry.uid = result.uid;
+            updateWorldInfoList();
+        } else return 'failed';
+    } else {
+        const key = retryableUpdateKey(worldName, uid);
+        outcome = await queueDecision(key, async () => {
+            if (!processing.canProcess() || !canRecheckDecision(entry)) return 'failed';
+            pendingLegacyRechecks.add(key);
+            try {
+                const data = structuredClone(await loadWorldInfo(worldName));
+                const current = data?.entries?.[uid];
+                const matches = item => processing.canProcess() && pendingLegacyRechecks.has(key)
+                    && item?.disable && item.comment === comment && item.content === update
+                    && (!entry.identity || item.characterSaverIdentity === entry.identity)
+                    && !isRetryableUpdate(worldName, item);
+                if (!matches(current) || !isNumberedUpdateCommentForCharacter(comment, characterName)) return 'failed';
+                const stem = findCharacterStem(data, characterName);
+                const result = await askDecisionModelDetailed(characterName, stem, update,
+                    { worldName, uid, comment, recheck: true, identity: current.characterSaverIdentity });
+                if (!processing.canProcess() || !pendingLegacyRechecks.has(key) || result.retryable) return 'failed';
+                if (!result.confirmed) return 'rejected';
+                const activated = await setRecentEntryDisabled(worldName, uid, false, (item, fresh) =>
+                    matches(item) && item.characterSaverIdentity === current.characterSaverIdentity
+                    && findCharacterStem(fresh, characterName) === stem);
+                return activated ? 'active' : 'failed';
+            } finally {
+                pendingLegacyRechecks.delete(key);
+            }
+        });
+    }
+    if (outcome !== 'failed') {
+        entry.recheckedAt = Date.now();
+        saveSettings();
+    }
+    return outcome;
+}
+
 /**
  * Applies an explicit manual override from the Decision Log. Retryable errors
  * are deliberately excluded: only a completed legacy review or a clear
  * contract rejection can be overridden here.
  */
 async function activateDecisionLogEntry(entry) {
-    if (!entry || entry.confirmed || !entry.worldName) return false;
+    if (!entry || entry.confirmed || entry.recheckedAt || !entry.worldName) return false;
     let result;
     if ((entry.kind === 'update' || entry.kind === 'contract') && entry.uid !== undefined && !entry.error) {
         const activated = await setRecentEntryDisabled(entry.worldName, entry.uid, false);
@@ -4406,7 +4492,7 @@ async function processDecision(worldName, characterName, saved, updateContent, p
             characterName,
             findCharacterStem(current.data, characterName),
             updateContent,
-            { worldName, uid: saved.uid, comment: saved.comment }
+            { worldName, uid: saved.uid, comment: saved.comment, identity: current.entry.characterSaverIdentity }
         );
 
         current = await loadCurrent();
@@ -5341,6 +5427,7 @@ if (typeof globalThis !== 'undefined') {
         openDecisionLogWindow,
         activateUpdateEntry,
         activateDecisionLogEntry,
+        recheckDecisionLogEntry,
         validatePlacementSettings,
         refreshPlacementControls,
         refreshStatusUi,
