@@ -117,8 +117,8 @@ and **NPC updates** in AI responses, automatically creates entries for them in t
     (binding question), `nouls` the individual values.
   - Structured NPC contract updates always require this connection, independently of
     `useDecisionModel`. Chat mode returns strict JSON `{"accepted":["candidate_0"]}`;
-    Decisions/System One requires four independent `noul` checks per fact (relevance, novelty,
-    durability and quality), each with explicit instructions and criteria. Batch up to 16 facts
+    Decisions/System One requires five independent `noul` checks per fact (relevance, novelty,
+    durability, character specificity and quality), each with explicit instructions and criteria. Batch up to 12 facts
     per request, pin the connection and threshold, and validate every batch before committing.
     The summary score is the highest per-fact minimum. Background excludes scene recaps
     and inferred lasting consequences.

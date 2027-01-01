@@ -3092,7 +3092,7 @@ test('systemone contract review filters per noul and sends the complete stem at 
     assert.match(saved.content, /- Goals= Find her brother/);
     assert.doesNotMatch(saved.content, /Behaviour|Scene-only panic/);
     const body = JSON.parse(env.context.__fetchCalls[0].options.body);
-    assert.equal(Object.keys(body.questions).length, 12);
+    assert.equal(Object.keys(body.questions).length, 15);
     assert.equal(body.state.existing_stem, stem);
     assert.equal(body.state.timestamp, '2025-01-02T03:04');
     assert.equal('story' in body.state, false);
@@ -3292,7 +3292,7 @@ test('invalid calendar timestamps, nested elements, and non-finite nouls fail cl
         + '<npc_update name="Bob" timestamp="2025-01-02T03:04">\n- Trait= Bold\n</npc_update>\n</npc_update>';
     assert.equal(env.api.prepareContractUpdate(nested).retryable, true);
     const prepared = env.api.prepareContractUpdate(contractXml('- Trait= Calm'));
-    const parsed = env.api.parseContractDecisionsResponse({ answers: { candidate_0_relevance: { noul: 2 }, candidate_0_quality: { noul: 1 },
+    const parsed = env.api.parseContractDecisionsResponse({ answers: { candidate_0_relevance: { noul: 2 }, candidate_0_character_specificity: { noul: 1 }, candidate_0_quality: { noul: 1 },
         candidate_0_novelty: { noul: 1 }, candidate_0_durability: { noul: 1 } } }, prepared);
     assert.equal(parsed.retryable, true);
     assert.deepEqual(Array.from(parsed.acceptedIds), []);
@@ -4189,7 +4189,7 @@ test('a manual retry click while paused is cancelled and works after unpause', a
 });
 
 const bisonConnection = { baseUrl: 'https://api.neuralwatt.com/v1/systemone', model: 'bison-1' };
-const contractChecks = ['relevance', 'novelty', 'durability', 'quality'];
+const contractChecks = ['relevance', 'novelty', 'durability', 'character_specificity', 'quality'];
 
 test('Selin incident with no story: require evidence of lasting impact and reject a scene recap', async () => {
     const env = setup({ decisionConnection: bisonConnection });
@@ -4239,28 +4239,28 @@ test('each check independently vetoes a fact below 0.5, missing scores block the
     }
 });
 
-test('Bison splits 17 facts at 64 questions and never commits an incomplete second batch', async () => {
+test('Bison splits 13 facts into batches of 12 and 1 and never commits an incomplete second batch', async () => {
     for (const incomplete of [false, true]) {
         const env = setup({ decisionConnection: bisonConnection });
-        const original = wrap(contractXml('- Relationships=\n' + Array.from({ length: 17 },
+        const original = wrap(contractXml('- Relationships=\n' + Array.from({ length: 13 },
             (_, i) => '  - Friend' + i + '= role=friend').join('\n')), true);
         env.context.chat.push({ mes: original });
         env.context.__fetchResponder = async (url, options) => {
             const ids = Object.keys(JSON.parse(options.body).questions);
             const answers = Object.fromEntries(ids.map(id => [id, { noul: 0.8 }]));
-            if (incomplete) delete answers.candidate_16_quality;
+            if (incomplete) delete answers.candidate_12_character_specificity;
             return { ok: true, status: 200, json: async () => ({ answers }) };
         };
         await env.api.processUpdates(0);
         const requests = env.context.__fetchCalls.map(call => JSON.parse(call.options.body));
-        assert.deepEqual(requests.map(body => Object.keys(body.questions).length), [64, 4]);
-        assert.equal(requests[1].state.candidates[0].id, 'candidate_16');
+        assert.deepEqual(requests.map(body => Object.keys(body.questions).length), [60, 5]);
+        assert.equal(requests[1].state.candidates[0].id, 'candidate_12');
         for (const question of Object.values(requests[1].questions)) {
-            assert.match(question.instructions, /`candidates\[0\]` \(ID candidate_16\)/);
+            assert.match(question.instructions, /`candidates\[0\]` \(ID candidate_12\)/);
         }
         assert.equal(env.calls.save, incomplete ? 0 : 1);
         assert.equal(env.context.chat[0].mes.trim(), incomplete ? original.trim() : '');
-        if (!incomplete) assert.match(Object.values(env.world.entries)[0].content, /Friend16/);
+        if (!incomplete) assert.match(Object.values(env.world.entries)[0].content, /Friend12/);
     }
 });
 
@@ -4399,4 +4399,57 @@ test('legacy Re-check refuses a reused UID before requesting a decision', async 
     assert.equal(await env.api.recheckDecisionLogEntry(original), 'failed');
     assert.equal(env.context.__fetchCalls.length, 1);
     assert.equal(env.world.entries[original.uid].disable, true);
+});
+
+test('Celeste: character specificity can reject both an isolated decision and game rules despite four passing scores', async () => {
+    const env = setup({ decisionConnection: bisonConnection });
+    const update = contractXml([
+        '- Behaviour= Retroactively replaces the voting stakes and admits the deception when challenged.',
+        '- Goals= Operate an open-pairing phase. At the next firepit each woman names a man. Unpaired women enter the next vote.',
+    ].join('\n'), 'name="Celeste Arendt" timestamp="2025-07-21T22:08"');
+    env.context.__contractNouls = {
+        candidate_0_relevance: 0.999, candidate_0_novelty: 0.994, candidate_0_durability: 0.783, candidate_0_quality: 0.590,
+        candidate_1_relevance: 0.928, candidate_1_novelty: 0.996, candidate_1_durability: 0.874, candidate_1_quality: 0.653,
+        // Simulated new answers; the original review only had the four checks above.
+        candidate_0_character_specificity: 0.49, candidate_1_character_specificity: 0.1,
+    };
+    env.context.chat.push({ mes: 'Private surrounding text.\n' + wrap(update, true) });
+    await env.api.processUpdates(0);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.equal(Object.keys(body.questions).length, 10);
+    assert.doesNotMatch(JSON.stringify(body), /Private surrounding text/);
+    assert.match(body.state.candidates[0].attribute_format, /isolated decisions/);
+    assert.match(body.state.candidates[1].attribute_format, /competition rules/);
+    for (const index of [0, 1]) {
+        const question = body.questions['candidate_' + index + '_character_specificity'];
+        assert.equal(question.type, 'noul');
+        assert.ok(question.instructions.includes('`candidates[' + index + ']` (ID candidate_' + index + ')'));
+        assert.match(question.instructions, /NPC as a person/);
+        assert.match(question.criteria.false, /isolated decision.*competition rules/);
+        assert.match(question.criteria.true, /time-limited/);
+    }
+    const log = env.api.getDecisionLog()[0];
+    assert.equal(log.threshold, 0.5);
+    assert.equal(log.noul, 0.49);
+    assert.equal(log.rejected, true);
+    assert.equal(log.nouls.candidate_1_character_specificity, 0.1);
+    assert.equal(env.calls.save, 0);
+    assert.equal(env.context.chat[0].mes.trim(), 'Private surrounding text.');
+    const messages = env.api.buildContractDecisionMessages('Celeste Arendt', '', env.api.prepareContractUpdate(update));
+    assert.match(messages[0].content, /Require character-specific information/);
+    assert.match(messages[1].content, /isolated decisions/);
+    assert.match(messages[1].content, /competition rules/);
+});
+
+test('Decisions keeps a time-limited personal goal at 0.5 while filtering out an isolated action', async () => {
+    const env = setup({ decisionConnection: { baseUrl: 'https://example.com/v1/decisions', model: 'test' } });
+    env.context.__contractNouls = { candidate_0_character_specificity: 0.49, candidate_1_character_specificity: 0.5 };
+    env.context.chat.push({ mes: wrap(contractXml('- Behaviour= Changes the vote today.\n- Goals= Find her brother before the ferry leaves tomorrow.'), true) });
+    await env.api.processUpdates(0);
+    const body = JSON.parse(env.context.__fetchCalls[0].options.body);
+    assert.equal(typeof body.state, 'string');
+    assert.match(body.questions.candidate_1_character_specificity.instructions, /candidate candidate_1 from the candidates JSON/);
+    const saved = Object.values(env.world.entries).find(entry => entry.comment === 'Update Alice #1');
+    assert.match(saved.content, /Find her brother/);
+    assert.doesNotMatch(saved.content, /Behaviour/);
 });
